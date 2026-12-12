@@ -3,6 +3,76 @@
 All notable changes to Fairy. Format loosely follows Keep a Changelog;
 version numbers are milestone tags, not semver promises.
 
+## [1.1.0] — Internet hands in the packaged app — 2026-12-12
+
+### Added
+- `src/system/web.ts`: the authoritative web layer. `assertPublicUrl` refuses
+  loopback, RFC1918, link-local, `.local`, `.internal` and `.onion`
+  destinations; `htmlToText` strips scripts and markup; `parseNewsRss` and
+  `parseWikiSearch` read the two indexes; `searchWeb` runs both in parallel and
+  survives either one failing; `fetchPage` returns a capped, labelled extract.
+  `fetch` is injected, so the module is unit-tested with a stub and no network.
+- `SystemDeps.webSearch` / `webFetch`; `main.ts` wires them to the global
+  `fetch`. The tool registry now exposes **ten** tools — the eight OS hands plus
+  `web_search` and `web_fetch`, both risk `read`.
+- The persona states Fairy is never limited to conversation and must search
+  before asserting anything current, then cite publisher and date.
+- `/search` and `/page` work in both shells: local where the dev bridge owns
+  `/api`, model directives in Electron.
+
+### Fixed
+- Status capability matrix marks the web hands live in both shells instead of
+  only the preview.
+
+### Tests
+- 16 new cases covering the URL guard, extraction, feed parsing, partial index
+  failure and HTTP errors. Suite: 29 files / 262 tests.
+
+## [1.0.0] — Preview internet and memory — 2026-12-10
+
+### Added
+- Dev bridge `/api/search` and `/api/fetch`, sharing the same evidence format as
+  the desktop layer.
+- `preview-memory.ts`: localStorage transcript plus durable facts, with a
+  compact digest attached to each request. `/remember`, `/memory`, `/forget`.
+- Keyless callers get one pre-flight search fed into a single streamed reply,
+  because the free upstream allows roughly one response every 45 seconds. A
+  four-round tool loop runs when `FAIRY_PREVIEW_API_KEY` is set.
+
+## [0.9.0] — Command harness — 2026-12-08
+
+### Added
+- `src/desktop/ui/commands.ts`: 21 slash commands, each declaring an explicit
+  effect — `local`, `model` or `electron` — so the UI states what it can and
+  cannot do instead of faking a result.
+- Command palette with ↑/↓ navigation, Tab completion and Esc dismissal.
+- Suggestion chips send the message immediately.
+- Status tab capability matrix listing every hand with its live/gated state.
+
+## [0.8.0] — Real ground truth — 2026-12-06
+
+### Added
+- `src/system/location.ts`: strict provenance chain `device` → `network`
+  (ipwho.is, 30-minute cache) → `timezone` → `none`. The resolved source is
+  displayed, never guessed.
+- `src/desktop/ui/environment.ts`: browser probes for hardware, display and
+  location, with approximate values labelled (`memoryApproximate`,
+  `uptimeIsSession`).
+- `SystemSnapshot` carries provenance fields; `/api/geo/reverse` names the place
+  from coordinates.
+
+## [0.7.0] — The presence shell — 2026-12-04
+
+### Changed
+- Replaced the 400 px sidebar with a full-window stage: `Stage.tsx` and
+  `HoloCore.tsx` render the eye as the interface, reacting to idle, listening,
+  thinking, speaking and alert states.
+- Slide-over Console with Chat, Status and Providers on one surface.
+- New cut-corner H.D.D. design system in `src/desktop/ui/theme.css`, offline
+  bundled fonts, window 1180×800, separate 224×224 orb window.
+- Boot ritual, agreement and readouts rebuilt against the new shell; the demo
+  bridge lets the UI run in a plain browser for design work.
+
 ## [0.6.0] — The companion update — 2026-11-08
 
 ### Added

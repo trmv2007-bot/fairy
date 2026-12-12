@@ -1,3 +1,21 @@
+# AGENTS — Fairy
+
+Working notes: decisions, traps, and what is verified.
+
+## Docs pass — version 1.1.0 (2026-12)
+- `package.json` and the lockfile now say 1.1.0 with MIT, matching the feature
+  naming used in notes (v0.7 → v1.1). Milestone tags are not semver promises.
+- README rewritten around the presence shell with a "what is actually real"
+  table (real / dev-only / scaffolded). The screenshot gallery is explicitly
+  labelled as the v0.6 shell; v0.7 shots are still uncaptured because CI has no
+  display server. Do not claim otherwise.
+- CHANGELOG covers 0.7.0–1.1.0. SECURITY.md documents the threat model and how
+  to report privately; CONTRIBUTING.md documents the two-shell rule and the
+  "never fake a capability" contract.
+- README says 22 slash commands and ten tools; keep those numbers in sync when
+  the lists change.
+
+---
 
 ## v1.1 — internet hands in the packaged app (2026-12)
 - `src/system/web.ts` is the canonical web layer: `assertPublicUrl` (blocks
