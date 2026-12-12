@@ -5,7 +5,12 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.js';
 import { OrbDock } from './OrbDock.js';
+import { installDemoBridge } from './demo-bridge.js';
 import { applyStoredAppearance } from './appearance.js';
+
+// Browser preview only (Freecode preview / `npm run dev:ui`): Electron injects
+// window.fairy via preload, so the demo link can never replace a real shell.
+if (!window.fairy) installDemoBridge();
 
 const container = document.getElementById('root');
 if (!container) throw new Error('missing #root mount element');

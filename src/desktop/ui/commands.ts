@@ -1,0 +1,329 @@
+// The harness: every instruction Fairy can take, in one typed list.
+//
+// Two audiences share this file:
+//   • the composer palette — typing "/" lists what is available, and
+//   • the Status page — a capability matrix that states, per hand, whether it
+//     is live in this shell or needs the Electron process.
+//
+// Effects are explicit:
+//   'local'    the UI performs it (open a page, clear the log, pin location)
+//   'model'    it becomes a directive the model answers from measured context
+//   'electron' the model must call a real OS tool, which only exists in the
+//              packaged app. The preview refuses rather than pretending.
+import type { ConsoleSection } from './types.js';
+
+export type CommandCategory = 'session' | 'measure' | 'files' | 'network' | 'control';
+export type CommandEffect = 'local' | 'model' | 'electron';
+export type LocalAction =
+  | 'status'
+  | 'providers'
+  | 'help'
+  | 'clear'
+  | 'voice'
+  | 'pin'
+  | 'where'
+  | 'time'
+  | 'search'
+  | 'readurl'
+  | 'remember'
+  | 'memory'
+  | 'forget';
+
+export interface CommandSpec {
+  /** Typed after the slash. */
+  name: string;
+  /** Argument hint shown in the palette, without angle brackets. */
+  args?: string;
+  summary: string;
+  category: CommandCategory;
+  effect: CommandEffect;
+  /** Local UI action, required when effect is 'local'. */
+  local?: LocalAction;
+  /** Model directive, required when effect is 'model' or 'electron'. */
+  prompt?: (args: string) => string;
+  /** True when the Electron command gate must be armed first. */
+  gated?: boolean;
+  /** Local action needs the preview HTTP bridge (/api), not the desktop app. */
+  previewOnly?: boolean;
+}
+
+export const COMMANDS: CommandSpec[] = [
+  {
+    name: 'help',
+    summary: 'List every command, with usage.',
+    category: 'session',
+    effect: 'local',
+    local: 'help',
+  },
+  {
+    name: 'status',
+    summary: 'Open operational status and Master’s gates.',
+    category: 'session',
+    effect: 'local',
+    local: 'status',
+  },
+  {
+    name: 'providers',
+    summary: 'Open model routes: endpoints, keys, pool.',
+    category: 'session',
+    effect: 'local',
+    local: 'providers',
+  },
+  {
+    name: 'clear',
+    summary: 'Close this transcript and start a clean one.',
+    category: 'session',
+    effect: 'local',
+    local: 'clear',
+  },
+  {
+    name: 'voice',
+    summary: 'Toggle spoken replies for this session.',
+    category: 'session',
+    effect: 'local',
+    local: 'voice',
+  },
+  {
+    name: 'where',
+    args: '—',
+    summary: 'Report the measured place, fix source and coordinates.',
+    category: 'measure',
+    effect: 'local',
+    local: 'where',
+  },
+  {
+    name: 'pin',
+    summary: 'Re-measure location; asks the device for its real position.',
+    category: 'measure',
+    effect: 'local',
+    local: 'pin',
+  },
+  {
+    name: 'time',
+    summary: 'Report local time, timezone and locale.',
+    category: 'measure',
+    effect: 'local',
+    local: 'time',
+  },
+  {
+    name: 'specs',
+    summary: 'Full device readout: OS, CPU, memory, GPU, displays.',
+    category: 'measure',
+    effect: 'model',
+    prompt: () => 'Give me the full system readout, Fairy: OS, CPU, memory, GPU, display, power, uptime. Measured values only.',
+  },
+  {
+    name: 'caps',
+    summary: 'What Fairy can actually do on this machine, and what is gated.',
+    category: 'measure',
+    effect: 'model',
+    prompt: () => 'List what you can do on this machine right now, exactly as wired: reads, acts, and what the command gate blocks. No embellishment.',
+  },
+  {
+    name: 'windows',
+    summary: 'Enumerate open windows through the native broker.',
+    category: 'control',
+    effect: 'electron',
+    prompt: () => 'Sweep the open windows on this machine and report titles and owning processes.',
+  },
+  {
+    name: 'files',
+    args: 'query',
+    summary: 'Search your home directory by file name.',
+    category: 'files',
+    effect: 'electron',
+    prompt: (args) => args.trim() === ''
+      ? 'Search my home directory for files, and tell me what you find.'
+      : `Search my home directory for files matching "${args.trim()}".`,
+  },
+  {
+    name: 'read',
+    args: 'path',
+    summary: 'Read a text file under your home directory.',
+    category: 'files',
+    effect: 'electron',
+    prompt: (args) => args.trim() === ''
+      ? 'Ask me which file to read, then read it.'
+      : `Read the text file at ${args.trim()} and summarise it.`,
+  },
+  {
+    name: 'net',
+    args: 'host',
+    summary: 'Probe interfaces, DNS and TCP latency.',
+    category: 'network',
+    effect: 'electron',
+    prompt: (args) => args.trim() === ''
+      ? 'Run network diagnostics: interfaces, DNS and TCP latency.'
+      : `Run network diagnostics against ${args.trim()}: resolution and TCP latency.`,
+  },
+  {
+    name: 'open',
+    args: 'url or path',
+    summary: 'Open a URL or a file in its default application.',
+    category: 'control',
+    effect: 'electron',
+    prompt: (args) => args.trim() === ''
+      ? 'Ask me what to open.'
+      : `Open ${args.trim()} for me.`,
+  },
+  {
+    name: 'run',
+    args: 'command',
+    summary: 'Run one allowlisted diagnostic — needs the gate armed.',
+    category: 'control',
+    effect: 'electron',
+    gated: true,
+    prompt: (args) => args.trim() === ''
+      ? 'List the allowlisted diagnostic commands you can run.'
+      : `Run the allowlisted diagnostic: ${args.trim()}.`,
+  },
+  {
+    name: 'search',
+    args: 'query',
+    summary: 'Search the live web now and show the raw, dated results.',
+    category: 'network',
+    effect: 'local',
+    local: 'search',
+    previewOnly: true,
+    prompt: (args) => args.trim() === ''
+      ? 'Search the web for something useful and tell me what you find.'
+      : `Search the web for "${args.trim()}" and report what you find, with publisher and date.`,
+  },
+  {
+    name: 'page',
+    args: 'url',
+    summary: 'Fetch one public page and show its readable text.',
+    category: 'files',
+    effect: 'local',
+    local: 'readurl',
+    previewOnly: true,
+    prompt: (args) => args.trim() === ''
+      ? 'Ask me which URL to read.'
+      : `Read ${args.trim()} and summarise it, quoting the source.`,
+  },
+  {
+    name: 'remember',
+    args: 'fact',
+    summary: 'Store a fact that survives restarts on this device.',
+    category: 'session',
+    effect: 'local',
+    local: 'remember',
+  },
+  {
+    name: 'memory',
+    summary: 'Show what is remembered, and how much transcript is stored.',
+    category: 'session',
+    effect: 'local',
+    local: 'memory',
+  },
+  {
+    name: 'forget',
+    summary: 'Erase remembered facts (the transcript is untouched).',
+    category: 'session',
+    effect: 'local',
+    local: 'forget',
+  },
+  {
+    name: 'next',
+    summary: 'Summarise where we are and give the next optimal move.',
+    category: 'session',
+    effect: 'model',
+    prompt: () => 'Summarize where we left off and give me the next optimal move.',
+  },
+];
+
+/** A hand: one real OS capability, and what it needs to work. */
+export interface Hand {
+  tool: string;
+  label: string;
+  effect: 'read' | 'act';
+  detail: string;
+  gated?: boolean;
+  broker?: boolean;
+}
+
+export const WEB_HANDS: Hand[] = [
+  { tool: 'web_search', label: 'Web search', effect: 'read', detail: 'live news + encyclopedia results, dated' },
+  { tool: 'web_fetch', label: 'Page read', effect: 'read', detail: 'public http(s) pages reduced to text' },
+];
+
+export const HANDS: Hand[] = [
+  { tool: 'web_search', label: 'Web search', effect: 'read', detail: 'live news + encyclopedia results, dated' },
+  { tool: 'web_fetch', label: 'Page read', effect: 'read', detail: 'public http(s) pages reduced to text' },
+  { tool: 'system_info', label: 'System readout', effect: 'read', detail: 'OS, CPU, memory, uptime, identity' },
+  { tool: 'power_status', label: 'Power readout', effect: 'read', detail: 'battery presence, charge, charging state' },
+  { tool: 'window_list', label: 'Window sweep', effect: 'read', detail: 'titles and owning processes', broker: true },
+  { tool: 'fs_search', label: 'File search', effect: 'read', detail: 'name search under home, credential paths withheld' },
+  { tool: 'fs_read_text', label: 'File read', effect: 'read', detail: 'UTF-8 text up to 32 KB under home' },
+  { tool: 'net_diagnostics', label: 'Network probe', effect: 'read', detail: 'interfaces, DNS, TCP 443/80 latency' },
+  { tool: 'shell_open', label: 'Open target', effect: 'act', detail: 'http(s) URL or a file under home' },
+  { tool: 'command_run', label: 'Command run', effect: 'act', detail: 'allowlisted diagnostics only', gated: true },
+];
+
+const BY_NAME = new Map(COMMANDS.map(c => [c.name, c]));
+
+export function findCommand(name: string): CommandSpec | null {
+  return BY_NAME.get(name.trim().replace(/^\//, '').toLowerCase()) ?? null;
+}
+
+export interface ParsedCommand {
+  command: CommandSpec;
+  args: string;
+  raw: string;
+}
+
+/** Parse "/name rest" into a known command. Unknown names return null. */
+export function parseCommand(input: string): ParsedCommand | null {
+  const text = input.trim();
+  if (!text.startsWith('/')) return null;
+  const withoutSlash = text.slice(1);
+  const match = withoutSlash.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  if (match === null) return null;
+  const command = findCommand(match[1] ?? '');
+  if (command === null) return null;
+  return { command, args: (match[2] ?? '').trim(), raw: text };
+}
+
+/** Palette filter for the text currently in the composer. */
+export function matchCommands(input: string): CommandSpec[] {
+  const text = input.startsWith('/') ? input.slice(1) : input;
+  if (text.includes(' ')) return [];
+  const needle = text.toLowerCase();
+  if (needle === '') return COMMANDS;
+  return COMMANDS
+    .filter(c => c.name.startsWith(needle))
+    .sort((a, b) => Number(b.name === needle) - Number(a.name === needle) || a.name.localeCompare(b.name));
+}
+
+/** Whether a command needs the packaged Electron process. */
+export function needsDesktop(command: CommandSpec): boolean {
+  return command.effect === 'electron';
+}
+
+/** The prompt handed to the model for a command, with its arguments. */
+export function commandPrompt(command: CommandSpec, args: string): string | null {
+  return command.prompt ? command.prompt(args) : null;
+}
+
+/** Short usage line, e.g. "/files <query>". */
+export function usageLine(command: CommandSpec): string {
+  return command.args === undefined ? `/${command.name}` : `/${command.name} <${command.args}>`;
+}
+
+/** Category label used by the palette and the help transcript. */
+export function categoryLabel(category: CommandCategory): string {
+  switch (category) {
+    case 'session': return 'session';
+    case 'measure': return 'measure';
+    case 'files': return 'files';
+    case 'network': return 'network';
+    case 'control': return 'control';
+  }
+}
+
+/** Which console page a local action belongs to, if any. */
+export function sectionFor(action: LocalAction): ConsoleSection | null {
+  if (action === 'status') return 'status';
+  if (action === 'providers') return 'providers';
+  return null;
+}

@@ -1,0 +1,635 @@
+// Dev-only HTTP middleware for the browser preview of Fairy.
+//
+// WHY THIS EXISTS
+// The packaged Electron app talks to the main process over IPC: real providers,
+// real key vault, real tools. A browser page has none of that. This middleware
+// is mounted by vite.config.ts in `vite dev` only (never in a build), and gives
+// the preview two things the page cannot do itself:
+//   • /api/chat        — a live, streaming model reply, using the measured
+//                        device/location context the page sends along.
+//   • /api/geo/reverse — reverse geocoding for the coordinates the browser's
+//                        Geolocation API returned (no key, no CORS).
+//
+// NOTHING HERE IS SECRET. The default upstream is a public, keyless
+// OpenAI-compatible endpoint. Set FAIRY_PREVIEW_LLM_URL / _MODEL / _API_KEY in
+// the environment to point at a different OpenAI-compatible provider. Keys are
+// read from process.env only and never stored in the project.
+//
+// The preview is a temporary instrument: it can be switched off entirely with
+// FAIRY_PREVIEW_OFFLINE=1, and then the page falls back to its scripted
+// simulation. No shell, file or OS tool is reachable from this endpoint.
+
+const DEFAULT_UPSTREAM = 'https://text.pollinations.ai/openai';
+const DEFAULT_MODEL = 'openai';
+const UPSTREAM_TIMEOUT_MS = 60_000;
+const GEO_TIMEOUT_MS = 7_000;
+const MAX_MESSAGE_CHARS = 4_000;
+const MAX_MESSAGES = 24;
+const RATE_LIMIT = 40; // requests
+const RATE_WINDOW_MS = 60_000;
+
+const rateBuckets = new Map();
+
+/** Read an allowlisted slice of the client's real environment to ground replies. */
+function normaliseContext(raw) {
+  const ctx = raw && typeof raw === 'object' ? raw : {};
+  const device = ctx.device && typeof ctx.device === 'object' ? ctx.device : {};
+  const location = ctx.location && typeof ctx.location === 'object' ? ctx.location : {};
+  const str = (v, max = 120) => (typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, max) : null);
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+  return {
+    now: str(ctx.now, 64),
+    timezone: str(ctx.timezone, 64),
+    locale: str(ctx.locale, 32),
+    device: {
+      os: str(device.os, 80),
+      arch: str(device.arch, 24),
+      hostname: str(device.hostname, 80),
+      cpuModel: str(device.cpuModel, 120),
+      cores: num(device.cores),
+      memoryMb: num(device.memoryMb),
+      gpu: str(device.gpu, 140),
+      screen: str(device.screen, 32),
+      browser: str(device.browser, 80),
+      source: str(device.source, 16),
+    },
+    memory: {
+      facts: Array.isArray(ctx.memory?.facts) ? ctx.memory.facts.filter((f) => typeof f === 'string').slice(-12) : [],
+      recent: Array.isArray(ctx.memory?.recent)
+        ? ctx.memory.recent
+            .filter((r) => r && (r.role === 'user' || r.role === 'assistant') && typeof r.content === 'string')
+            .slice(-6)
+            .map((r) => ({ role: r.role, content: r.content.slice(0, 300) }))
+        : [],
+    },
+    location: {
+      city: str(location.city, 80),
+      region: str(location.region, 80),
+      country: str(location.country, 80),
+      countryCode: str(location.countryCode, 8),
+      latitude: num(location.latitude),
+      longitude: num(location.longitude),
+      source: str(location.source, 16),
+    },
+  };
+}
+
+/** Grounding facts are stated once, plainly; the model is told not to invent more. */
+export function buildSystemPrompt(context) {
+  const c = normaliseContext(context);
+  const facts = [];
+  const place = [c.location.city, c.location.region, c.location.country].filter(Boolean).join(', ');
+  if (place) facts.push(`Location: ${place}${c.location.countryCode ? ` (${c.location.countryCode})` : ''} [source: ${c.location.source ?? 'unknown'}]`);
+  if (c.location.latitude !== null && c.location.longitude !== null) {
+    facts.push(`Coordinates: ${c.location.latitude.toFixed(3)}, ${c.location.longitude.toFixed(3)}`);
+  }
+  if (c.timezone) facts.push(`IANA timezone: ${c.timezone}`);
+  if (c.locale) facts.push(`Locale: ${c.locale}`);
+  if (c.now) facts.push(`Current local time: ${c.now}`);
+  if (c.device.os) facts.push(`Operating system: ${c.device.os}${c.device.arch ? ` (${c.device.arch})` : ''}`);
+  if (c.device.hostname) facts.push(`Hostname: ${c.device.hostname}`);
+  if (c.device.cpuModel) facts.push(`CPU: ${c.device.cpuModel}${c.device.cores ? ` × ${c.device.cores} logical cores` : ''}`);
+  if (c.device.memoryMb) facts.push(`Memory: ${Math.round(c.device.memoryMb)} MB${c.device.source === 'browser' ? ' (browser-reported, capped)' : ''}`);
+  if (c.device.gpu) facts.push(`GPU: ${c.device.gpu}`);
+  if (c.device.screen) facts.push(`Display: ${c.device.screen}`);
+  if (c.device.browser) facts.push(`Runtime: ${c.device.browser}`);
+
+  const memory = c.memory && typeof c.memory === 'object' ? c.memory : {};
+  const kept = Array.isArray(memory.facts) ? memory.facts.filter(f => typeof f === 'string').slice(-12) : [];
+  const recent = Array.isArray(memory.recent) ? memory.recent.filter(r => r && typeof r.content === 'string').slice(-6) : [];
+
+  return [
+    'You are Fairy, the Type-III resident intelligence of the H.D.D. terminal from Zenless Zone Zero.',
+    'Address the user as "Master". Voice: dry, precise, faintly bureaucratic, quietly proud; short paragraphs;',
+    'never cheerful filler, never emoji, never bullet-point spam. You are a projection presence, not a chatbot.',
+    '',
+    'MEASURED GROUND TRUTH (from this machine, this session):',
+    facts.length > 0 ? facts.map(f => `- ${f}`).join('\n') : '- No device context was supplied. Say so if asked.',
+    kept.length > 0 ? `\nWHAT MASTER ASKED YOU TO REMEMBER (persisted on this device):\n${kept.map(f => `- ${f}`).join('\n')}` : '',
+    recent.length > 0
+      ? `\nEARLIER IN THIS DEVICE'S LOG (may be from a previous session):\n${recent.map(r => `${r.role === 'user' ? 'Master' : 'Fairy'}: ${r.content}`).join('\n')}`
+      : '',
+    '',
+    'INTERNET: you have live web search and page reading in this build. When a question depends on',
+    'current events, versions, prices or anything after your training data, search first and cite the',
+    'publisher and date. If the results do not settle the question, say exactly that.',
+    '',
+    'RULES',
+    '1. When asked about the system, location, time or hardware, use only the measured facts above. Never invent',
+    '   specs, temperatures, serial numbers, owners, neighbours or network details.',
+    '2. If a fact is missing, state that it is not measured in this shell and name what would measure it.',
+    '3. This session runs in a browser preview with no OS tools and no file access. Say that plainly if asked to',
+    '   perform device actions; do not pretend an action succeeded.',
+    '4. Keep replies under about 120 words unless Master asks for detail.',
+  ].join('\n');
+}
+
+function json(res, status, body) {
+  res.statusCode = status;
+  res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('cache-control', 'no-store');
+  res.end(JSON.stringify(body));
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function allow(ip) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(ip);
+  if (!bucket || now - bucket.start > RATE_WINDOW_MS) {
+    rateBuckets.set(ip, { start: now, count: 1 });
+    return true;
+  }
+  bucket.count += 1;
+  return bucket.count <= RATE_LIMIT;
+}
+
+function upstreamConfig() {
+  const url = process.env.FAIRY_PREVIEW_LLM_URL?.trim() || DEFAULT_UPSTREAM;
+  const model = process.env.FAIRY_PREVIEW_MODEL?.trim() || DEFAULT_MODEL;
+  const key = process.env.FAIRY_PREVIEW_API_KEY?.trim() || '';
+  return { url, model, key };
+}
+
+
+/** Cheap heuristic: which questions are worth a live search hop? */
+export function needsLiveSearch(text) {
+  const t = String(text ?? '').toLowerCase().trim();
+  if (t.length < 8) return false;
+  if (/^(hi|hello|hey|yo|thanks|thank you|good (morning|evening|night))\b/.test(t)) return false;
+  if (/^(clear|help|status|specs?|who are you)\b/.test(t) && t.length < 40) return false;
+  return true;
+}
+
+/** One streamed completion without tools; returns the full text. */
+async function streamOnce({ url, model, systemPrompt, history }) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+    body: JSON.stringify({
+      model,
+      stream: true,
+      temperature: 0.6,
+      max_tokens: 700,
+      messages: [{ role: 'system', content: systemPrompt }, ...history],
+    }),
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+  });
+  if (!response.ok || !response.body) throw new Error(`upstream ${response.status}`);
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let text = '';
+  for await (const chunk of response.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (payload === '[DONE]') return text;
+      try {
+        const delta = JSON.parse(payload)?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string') text += delta;
+      } catch { /* keep streaming */ }
+    }
+  }
+  return text;
+}
+
+async function handleChat(req, res) {
+  if (process.env.FAIRY_PREVIEW_OFFLINE === '1') {
+    return json(res, 503, { ok: false, error: 'preview link disabled' });
+  }
+  const ip = req.socket?.remoteAddress ?? 'unknown';
+  if (!allow(ip)) return json(res, 429, { ok: false, error: 'slow down, Master' });
+
+  let body;
+  try {
+    body = JSON.parse(await readBody(req));
+  } catch {
+    return json(res, 400, { ok: false, error: 'invalid json' });
+  }
+
+  const incoming = Array.isArray(body?.messages) ? body.messages : [];
+  const history = incoming
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    .slice(-MAX_MESSAGES)
+    .map(m => ({ role: m.role, content: m.content.slice(0, MAX_MESSAGE_CHARS) }));
+  if (history.length === 0) return json(res, 400, { ok: false, error: 'no messages' });
+
+  const { url, model, key } = upstreamConfig();
+
+  res.statusCode = 200;
+  res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('connection', 'keep-alive');
+  res.setHeader('x-accel-buffering', 'no');
+  res.flushHeaders?.();
+
+  const send = (payload) => {
+    if (res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  try {
+    const question = [...history].reverse().find(m => m.role === 'user')?.content ?? '';
+    let systemPrompt = buildSystemPrompt(body?.context);
+
+    // Free keyless upstreams allow about one reply per 45 s, so a multi-step tool
+    // loop cannot finish. Instead, gather live evidence in ONE hop and hand it to
+    // a single model call — real browsing, one upstream request.
+    if (!key && needsLiveSearch(question)) {
+      const started = Date.now();
+      send({ tool: { name: 'web_search', label: 'web search', status: 'start', summary: question.slice(0, 120) } });
+      const evidence = await webSearch(question.slice(0, 200)).catch(err => `SEARCH FAILED: ${err instanceof Error ? err.message : String(err)}`);
+      send({ tool: { name: 'web_search', label: 'web search', status: evidence.startsWith('SEARCH FAILED') ? 'error' : 'ok', durationMs: Date.now() - started, summary: question.slice(0, 120) } });
+      systemPrompt += `\n\nLIVE INTERNET — retrieved ${new Date().toISOString()} for this question:\n${evidence}\n` +
+        'Use these results for anything time-sensitive, cite publisher and date, and do not contradict them from memory.';
+    }
+
+    const { text } = key
+      ? await runToolLoop({
+          url,
+          model,
+          key,
+          systemPrompt,
+          history,
+          onToolEvent: (event) => send({ tool: event }),
+        })
+      : { text: await streamOnce({ url, model, systemPrompt, history }) };
+
+    // The answer is complete here; chunk it so the UI still types it out like a
+    // stream, rather than dumping a wall of text.
+    const pieces = text.match(/[\s\S]{1,26}/g) ?? [text];
+    for (const piece of pieces) {
+      send({ delta: piece });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    send({ text });
+    res.write('data: [DONE]\n\n');
+    res.end();
+  } catch (err) {
+    send({ error: err instanceof Error ? err.message : 'preview link failed' });
+    res.end();
+  }
+}
+
+const geoCache = new Map();
+
+// ── Internet hands (preview) ────────────────────────────────────────────────
+// The model cannot browse on its own; these three tools run HERE, in the dev
+// server, and their results are fed back as tool messages. Nothing is simulated:
+// every string returned came off the wire this session, and it is labelled with
+// its source and timestamp.
+//
+// Search index: Google News RSS (current headlines with publisher + date) and
+// the Wikipedia API (encyclopedic). Page reading: a direct GET, HTML reduced to
+// text. General web ranking is deliberately not faked — if those two indexes do
+// not know something, Fairy says so.
+
+const FETCH_TIMEOUT_MS = 12_000;
+const FETCH_MAX_BYTES = 512 * 1024;
+const EXTRACT_MAX_CHARS = 6_000;
+
+const WEB_TOOL_DECLARATIONS = [
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description:
+        'Search the live internet. Returns recent news items (title, publisher, date, link) from Google News ' +
+        'and encyclopedic matches from Wikipedia. Use for anything time-sensitive or beyond training data.',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string', description: 'search terms', minLength: 1, maxLength: 200 } },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description:
+        'Fetch one public http(s) page and return its readable text (scripts and markup stripped, capped). ' +
+        'Use after web_search to read a specific source, or on a URL Master named.',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string', description: 'absolute http(s) URL', minLength: 8, maxLength: 2000 } },
+        required: ['url'],
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+/** Reject anything that is not a public http(s) destination. */
+export function assertPublicUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('not a valid absolute URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('only http(s) URLs are fetchable');
+  const host = url.hostname.toLowerCase();
+  const blockedHost =
+    host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal') ||
+    host.endsWith('.local') || host === '[::1]' || host === '::1' || host.endsWith('.onion') ||
+    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || host === '0.0.0.0';
+  if (blockedHost) throw new Error('destination is not on the public internet');
+  return url;
+}
+
+function htmlToText(html) {
+  return html
+    .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|tr|br)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+}
+
+async function readTextBody(response, limit) {
+  const reader = response.body?.getReader();
+  if (!reader) return (await response.text()).slice(0, limit);
+  const decoder = new TextDecoder();
+  let total = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += decoder.decode(value, { stream: true });
+    if (total.length >= limit) { await reader.cancel().catch(() => {}); break; }
+  }
+  return total.slice(0, limit);
+}
+
+function unaugmentGoogleLink(link) {
+  // Google News links are redirect wrappers; keep them, but prefer the publisher
+  // when the feed exposes one.
+  return typeof link === 'string' ? link.slice(0, 500) : '';
+}
+
+async function webSearch(query) {
+  const q = query.trim().slice(0, 200);
+  if (q === '') throw new Error('empty query');
+  const stamp = new Date().toISOString();
+  const out = [`web_search("${q}") at ${stamp}`];
+
+  const newsUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-US&gl=US&ceid=US:en`;
+  const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&format=json&srlimit=5`;
+
+  const [newsRes, wikiRes] = await Promise.allSettled([
+    fetch(newsUrl, { headers: { accept: 'application/rss+xml' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }),
+    fetch(wikiUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }),
+  ]);
+
+  if (newsRes.status === 'fulfilled' && newsRes.value.ok) {
+    const xml = await readTextBody(newsRes.value, FETCH_MAX_BYTES);
+    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 8);
+    const rows = items.map((m) => {
+      const block = m[1] ?? '';
+      const title = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? '';
+      const link = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? '';
+      const date = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? '';
+      const source = block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] ?? '';
+      return `- ${htmlToText(title).slice(0, 160)} | ${htmlToText(source).slice(0, 40)} | ${date.slice(0, 31)} | ${unaugmentGoogleLink(link)}`;
+    });
+    out.push(rows.length > 0 ? `NEWS (Google News, live):\n${rows.join('\n')}` : 'NEWS: no items returned.');
+  } else {
+    out.push('NEWS: feed unavailable.');
+  }
+
+  if (wikiRes.status === 'fulfilled' && wikiRes.value.ok) {
+    const data = await wikiRes.value.json().catch(() => null);
+    const hits = Array.isArray(data?.query?.search) ? data.query.search.slice(0, 5) : [];
+    const rows = hits.map((h) => `- ${String(h.title).slice(0, 120)} — ${htmlToText(String(h.snippet ?? '')).slice(0, 220)} | https://en.wikipedia.org/wiki/${encodeURIComponent(String(h.title).replace(/ /g, '_'))}`);
+    out.push(rows.length > 0 ? `ENCYCLOPEDIC (Wikipedia):\n${rows.join('\n')}` : 'ENCYCLOPEDIC: no matches.');
+  } else {
+    out.push('ENCYCLOPEDIC: unavailable.');
+  }
+
+  out.push('Cite the publisher and date above. If these do not answer the question, say so instead of filling gaps.');
+  return out.join('\n\n');
+}
+
+async function webFetch(rawUrl) {
+  const url = assertPublicUrl(rawUrl.trim());
+  const response = await fetch(url.toString(), {
+    redirect: 'follow',
+    headers: { accept: 'text/html,application/xhtml+xml,text/plain;q=0.9', 'user-agent': 'FairyPreview/0.9 (+read-only)' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${url.hostname}`);
+  const type = response.headers.get('content-type') ?? '';
+  const body = await readTextBody(response, FETCH_MAX_BYTES);
+  const text = /html|xml/.test(type) ? htmlToText(body) : body;
+  const cleaned = text.replace(/\n{3,}/g, '\n\n').trim().slice(0, EXTRACT_MAX_CHARS);
+  if (cleaned === '') throw new Error('page returned no readable text');
+  return `web_fetch(${url.toString()}) at ${new Date().toISOString()}\nsource: ${url.hostname} · ${type || 'unknown type'}\n\n${cleaned}`;
+}
+
+/** Run one tool call. Throws a model-facing error on refusal/failure. */
+export async function executeWebTool(name, rawArgs) {
+  let args;
+  try {
+    args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : (rawArgs ?? {});
+  } catch {
+    throw new Error('arguments are not valid JSON');
+  }
+  if (name === 'web_search') {
+    const query = typeof args?.query === 'string' ? args.query : '';
+    return webSearch(query);
+  }
+  if (name === 'web_fetch') {
+    const url = typeof args?.url === 'string' ? args.url : '';
+    if (url === '') throw new Error('url is required');
+    return webFetch(url);
+  }
+  throw new Error(`unknown tool '${name}'`);
+}
+
+const TOOL_ROUNDS = 4;
+const TOOL_LABELS = { web_search: 'web search', web_fetch: 'page fetch' };
+
+/**
+ * Ask the model with tools attached. Tool results are fed back until the model
+ * answers, then the final text is returned whole (the caller chunks it out).
+ */
+async function runToolLoop({ url, model, key, systemPrompt, history, onToolEvent }) {
+  const messages = [{ role: 'system', content: systemPrompt }, ...history];
+  const events = [];
+
+  for (let round = 0; round < TOOL_ROUNDS; round += 1) {
+    const headers = { 'content-type': 'application/json', accept: 'application/json' };
+    if (key) headers.authorization = `Bearer ${key}`;
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        stream: false,
+        temperature: 0.6,
+        max_tokens: 800,
+        tools: WEB_TOOL_DECLARATIONS,
+        tool_choice: 'auto',
+        messages,
+      }),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    }).catch(err => err);
+
+    if (res instanceof Error) throw new Error(`upstream unreachable: ${res.message}`);
+    if (!res.ok) throw new Error(`upstream ${res.status}`);
+
+    const payload = await res.json().catch(() => null);
+    const choice = payload?.choices?.[0];
+    if (!choice) throw new Error('upstream returned no choice');
+
+    const calls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
+    if (calls.length === 0) {
+      const text = typeof choice.message?.content === 'string' ? choice.message.content : '';
+      if (text.trim() === '') throw new Error('upstream returned an empty answer');
+      return { text, events };
+    }
+
+    messages.push(choice.message);
+    for (const call of calls.slice(0, 3)) {
+      const name = call?.function?.name ?? 'unknown';
+      const label = TOOL_LABELS[name] ?? name;
+      let argsPreview = '';
+      try { argsPreview = String(JSON.parse(call?.function?.arguments ?? '{}')?.query ?? JSON.parse(call?.function?.arguments ?? '{}')?.url ?? ''); } catch { /* preview only */ }
+      const announce = { name, label, status: 'start', summary: argsPreview.slice(0, 120) };
+      events.push(announce);
+      onToolEvent?.(announce);
+      const started = Date.now();
+      let content;
+      try {
+        content = await executeWebTool(name, call?.function?.arguments);
+        const okEvent = { name, label, status: 'ok', durationMs: Date.now() - started, summary: argsPreview.slice(0, 120) };
+        events.push(okEvent);
+        onToolEvent?.(okEvent);
+      } catch (err) {
+        content = `TOOL ERROR: ${err instanceof Error ? err.message : String(err)}`;
+        const errEvent = { name, label, status: 'error', durationMs: Date.now() - started, summary: content.slice(0, 120) };
+        events.push(errEvent);
+        onToolEvent?.(errEvent);
+      }
+      messages.push({ role: 'tool', tool_call_id: call?.id ?? `call_${round}`, content: content.slice(0, 12_000) });
+    }
+  }
+
+  throw new Error('tool rounds exhausted without an answer');
+}
+
+async function handleReverseGeo(req, res, query) {
+  const lat = Number(query.get('lat'));
+  const lon = Number(query.get('lon'));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return json(res, 400, { ok: false, error: 'bad coordinates' });
+  }
+  const cacheKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+  const cached = geoCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 10 * 60_000) return json(res, 200, cached.data);
+
+  const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`;
+  const upstream = await fetch(url, { signal: AbortSignal.timeout(GEO_TIMEOUT_MS) }).catch(err => err);
+  if (upstream instanceof Error || !upstream.ok) {
+    return json(res, 502, { ok: false, error: 'geocoder unavailable' });
+  }
+  const data = await upstream.json().catch(() => null);
+  if (!data) return json(res, 502, { ok: false, error: 'geocoder returned no data' });
+
+  const payload = {
+    ok: true,
+    location: {
+      city: data.city || data.locality || data.principalSubdivision || null,
+      region: data.principalSubdivision || null,
+      country: data.countryName || null,
+      countryCode: data.countryCode || null,
+      latitude: lat,
+      longitude: lon,
+      source: 'device',
+    },
+  };
+  geoCache.set(cacheKey, { at: Date.now(), data: payload });
+  return json(res, 200, payload);
+}
+
+/**
+ * Vite plugin: mounts /api on the dev server only. `configureServer` is not
+ * called for `vite build`, so the packaged app never contains these routes.
+ */
+export function previewApiPlugin() {
+  return {
+    name: 'fairy-preview-api',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use('/api', async (req, res, next) => {
+        const url = new URL(req.url ?? '/', 'http://preview.local');
+        try {
+          if (url.pathname === '/health' && req.method === 'GET') {
+            const { model } = upstreamConfig();
+            return json(res, 200, {
+              ok: process.env.FAIRY_PREVIEW_OFFLINE !== '1',
+              mode: process.env.FAIRY_PREVIEW_OFFLINE === '1' ? 'offline' : 'live',
+              model,
+              chat: true,
+              reverseGeo: true,
+              web: true,
+              tools: ['web_search', 'web_fetch'],
+            });
+          }
+          if (url.pathname === '/chat' && req.method === 'POST') return await handleChat(req, res);
+          if (url.pathname === '/geo/reverse' && req.method === 'GET') return await handleReverseGeo(req, res, url.searchParams);
+          if (url.pathname === '/search' && req.method === 'GET') {
+            const q = url.searchParams.get('q') ?? '';
+            if (q.trim() === '') return json(res, 400, { ok: false, error: 'q is required' });
+            const result = await webSearch(q).catch(err => `SEARCH FAILED: ${err instanceof Error ? err.message : String(err)}`);
+            const failed = result.startsWith('SEARCH FAILED');
+            return json(res, failed ? 502 : 200, { ok: !failed, result });
+          }
+          if (url.pathname === '/fetch' && req.method === 'GET') {
+            const target = url.searchParams.get('url') ?? '';
+            const result = await webFetch(target).catch(err => `FETCH FAILED: ${err instanceof Error ? err.message : String(err)}`);
+            const failed = result.startsWith('FETCH FAILED');
+            return json(res, failed ? 502 : 200, { ok: !failed, result });
+          }
+          return json(res, 404, { ok: false, error: 'unknown preview route' });
+        } catch (err) {
+          if (!res.headersSent) json(res, 500, { ok: false, error: err instanceof Error ? err.message : 'preview error' });
+          else res.end();
+        }
+      });
+    },
+  };
+}

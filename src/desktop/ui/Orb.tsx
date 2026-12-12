@@ -108,6 +108,10 @@ export interface OrbProps {
   state: OrbState;
   label?: string;
   onClick?: () => void;
+  /** Edge length of the hit target in px (the SVG scales); default 84. */
+  size?: number;
+  /** Bare: no badge chrome — the holo stage frames the eye instead. */
+  bare?: boolean;
 }
 
 /**
@@ -115,10 +119,36 @@ export interface OrbProps {
  * state; the mandala rings rotate (v0.5) and the pupil dilates per state.
  * aria-label contract ("Fairy orb: <state>") is kept for tests + a11y.
  */
-export function Orb({ state, label, onClick }: OrbProps): React.ReactElement {
+export function Orb({ state, label, onClick, size = 84, bare = false }: OrbProps): React.ReactElement {
   const c = COLORS[state];
   const busy = state === 'thinking' || state === 'working';
   const alert = state === 'approval-needed' || state === 'error';
+  const eye = (
+    <EyeMark
+      size={bare ? size : Math.round(size * 0.82)}
+      color={c}
+      busy={busy}
+      gradId={`f-iris-${state}`}
+      spin
+      counterSpin
+      pulse={alert}
+      pupilR={PUPIL_R[state]}
+    />
+  );
+  if (bare) {
+    return (
+      <button
+        type="button"
+        className="f-orb-bare"
+        aria-label={`Fairy orb: ${state}${label ? ' - ' + label : ''}`}
+        onClick={onClick}
+        title={`Fairy: ${STATE_LABELS[state]}`}
+        style={{ width: size, height: size }}
+      >
+        {eye}
+      </button>
+    );
+  }
   return (
     <button
       type="button"
@@ -126,9 +156,9 @@ export function Orb({ state, label, onClick }: OrbProps): React.ReactElement {
       onClick={onClick}
       title={`Fairy: ${STATE_LABELS[state]}`}
       style={{
-        width: 84,
-        height: 72,
-        borderRadius: 12,
+        width: size,
+        height: Math.round(size * 0.86),
+        borderRadius: 10,
         cursor: 'pointer',
         flexShrink: 0,
         display: 'flex',
@@ -137,20 +167,12 @@ export function Orb({ state, label, onClick }: OrbProps): React.ReactElement {
         padding: 4,
         boxSizing: 'border-box',
         background: 'radial-gradient(circle at 50% 42%, #0d1830 0%, #030510 74%)',
-        border: `2px solid ${c}`,
+        border: `1px solid ${c}`,
         boxShadow: `0 0 18px ${c}44, inset 0 0 16px ${c}22`,
         transition: 'box-shadow 0.3s ease, border-color 0.3s ease',
       }}
     >
-      <EyeMark
-        color={c}
-        busy={busy}
-        gradId={`f-iris-${state}`}
-        spin
-        counterSpin
-        pulse={alert}
-        pupilR={PUPIL_R[state]}
-      />
+      {eye}
     </button>
   );
 }

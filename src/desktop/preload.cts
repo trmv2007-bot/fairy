@@ -47,6 +47,7 @@ const bridge: FairyBridge = {
   },
   system: {
     snapshot: () => ipcRenderer.invoke('system:snapshot'),
+    refineLocation: () => ipcRenderer.invoke('system:refineLocation'),
   },
   shell: {
     togglePanel: () => ipcRenderer.invoke('shell:togglePanel'),

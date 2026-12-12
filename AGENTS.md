@@ -1,0 +1,100 @@
+
+## v1.1 — internet hands in the packaged app (2026-12)
+- `src/system/web.ts` is the canonical web layer: `assertPublicUrl` (blocks
+  loopback/private/local/.onion), `htmlToText`, `parseNewsRss`,
+  `parseWikiSearch`, `searchWeb`, `fetchPage`. `fetch` is injected, so it is
+  fully unit-testable with a stub and needs no network in CI.
+- `SystemDeps` gained `webSearch` / `webFetch`; `main.ts` wires them to
+  `globalThis.fetch`. The registry now exposes TEN tools: the eight OS hands plus
+  `web_search` and `web_fetch`, both risk `read`.
+- The chat persona states Fairy is never limited to conversation and must search
+  before asserting anything current, then cite publisher and date.
+- Status matrix treats the web hands as live in BOTH shells; `/search` and
+  `/page` are local in the preview (it owns `/api`) and become model directives
+  in Electron, so the same command works everywhere.
+- Known duplication: `server/preview-api.mjs` keeps its own JS copy of the
+  search/extract logic because the Vite plugin cannot import TypeScript. Keep the
+  two in sync; `src/system/web.ts` is authoritative.
+- Verified for real: compiled `dist/system/web.js` searched live in 423 ms and
+  fetched a page; preview chat answered a current-events question with citation.
+
+---
+
+## v1.0 — internet hands + persistent preview memory (2026-12)
+- Live web access in the preview: `web_search` (Google News RSS + Wikipedia API)
+  and `web_fetch` (public http(s) only, text extraction, 512 KB cap). Both live in
+  `server/preview-api.mjs`; routes are `/api/search?q=`, `/api/fetch?url=`.
+  `assertPublicUrl` blocks localhost/private ranges.
+- The keyless upstream allows ~1 reply per 45 s, which makes a multi-step tool
+  loop time out. So for keyless callers the handler runs ONE pre-flight
+  `webSearch` and feeds the dated evidence into a single streamed call. With
+  `FAIRY_PREVIEW_API_KEY` set, a real 4-round tool loop runs instead.
+- Every answer that used search is cited; when sources are thin Fairy says so
+  rather than filling gaps.
+- `src/desktop/ui/preview-memory.ts`: transcript + arbitrary facts in
+  localStorage. `/remember`, `/memory`, `/forget`; digest is sent with each turn
+  so a reload continues the thread. Facts never leave the device except as the
+  compact digest in a chat request.
+- Harness now has 21 commands: `/search`, `/page`, `/remember`, `/memory`,
+  `/forget` added. `HANDS` + `WEB_HANDS` drive the Status capability matrix.
+- Git: repo initialised in the workspace with the `origin` remote already set;
+  pushing needs the owner's GitHub credential (never stored here).
+
+---
+
+## v0.9 — command harness + hands (2026-12)
+- `src/desktop/ui/commands.ts` is the single source of truth for the harness:
+  `COMMANDS` (17 slash commands) and `HANDS` (the 8 real OS tools).
+  Effects are explicit — `local` runs in the UI, `model` becomes a directive,
+  `electron` needs the packaged app. The preview refuses `electron` commands and
+  says so instead of pretending; it never fakes a tool result.
+- Composer: typing `/` opens a palette (↑/↓ move, Tab completes, Enter runs,
+  Esc dismisses). Result text appears in `.f-harness-note`, not the transcript.
+- Suggestion chips now SEND immediately instead of only filling the composer.
+- Status gained a "Computer use" matrix showing each hand's state (preview ·
+  detached / broker offline / gate disarmed / read|act). Keep `HANDS` in sync
+  with `SPECS` in `src/system/tools.ts` when adding a tool.
+- The Electron system prompt states that operating the computer is Fairy's
+  specialty: act first with a tool, report after.
+
+---
+
+## v0.8 — real location + real specs (2026-12)
+- `src/system/location.ts` resolves a place with provenance: `device` (browser
+  coordinates) > `network` (ipwho.is, 30 min cache) > `timezone` > `none`.
+  Never guesses; the UI prints the `fix:` source.
+- `SystemSnapshot` gained optional `source`, `gpu`, `screen`, `timezone`,
+  `locale`, `memoryApproximate`, `uptimeIsSession`, `storage*`, `connection`,
+  `location`. Browser values are marked approximate instead of invented.
+- `src/desktop/ui/environment.ts` collects the browser-visible subset (OS hints,
+  cores, deviceMemory, WebGL renderer, screen, battery, storage) and asks for the
+  real device position only after an explicit "Use device position" click.
+- Live preview chat: `server/preview-api.mjs` mounts `/api/chat` (streaming) and
+  `/api/geo/reverse` in `vite dev` only — a Vite plugin, so no HTTP route exists
+  in a build. Default upstream is keyless; override with
+  `FAIRY_PREVIEW_LLM_URL` / `_MODEL` / `_API_KEY`, or disable with
+  `FAIRY_PREVIEW_OFFLINE=1`. It grounds replies in the measured context and has
+  no shell/file access. The page badge reads PREVIEW LINK vs SIMULATION.
+- Stage ticker and telemetry are generated from the snapshot; the fictional
+  RopeNet ticker text is gone.
+
+---
+
+## v0.7 — H.D.D. presence shell (2026-12)
+- UI is now a full-window presence screen (`Stage.tsx`, `HoloCore.tsx`) plus a
+  slide-over console (`Console.tsx`) with one rail (Chat / Status / Providers).
+  The old 400px sidebar + orb badge is gone; the whole sigil is the control.
+- Design system lives in `src/desktop/ui/theme.css`; display type is bundled in
+  `src/desktop/ui/fonts/` (Chakra Petch, IBM Plex) so the app renders offline.
+- `demo-bridge.ts` is a browser-only simulation installed by `renderer.tsx`
+  when no Electron preload bridge exists, so the preview is usable. It never
+  runs in Electron and is labelled SIMULATION in the UI.
+- Contracts kept for e2e: dialog `aria-label="Fairy side panel"`, heading named
+  Fairy, rail buttons aria-labelled Chat/Status/Providers, a single textarea,
+  "Sign the agreement", "Close panel", tool activity `aria-label`.
+- `vite.config.ts` sets `strictPort: true`: the preview proxy and health check
+  always use the assigned port, so a busy port fails visibly instead of drifting
+  to 3001+. Note this sandbox can inherit ownerless IPv6-only listeners from an
+  earlier session; they block a `::` bind but not `0.0.0.0`, which is why the
+  dev server is started with `--host 0.0.0.0`. `.freecode/portclear.py <ports>`
+  frees a port by listening-socket ownership (never by process name).

@@ -178,6 +178,12 @@ export interface FairyBridge {
   system: {
     /** Real device readout for the Status HUD — measured in the main process. */
     snapshot(): Promise<SystemSnapshotResult>;
+    /**
+     * Refresh the location fix after an explicit user action. Electron re-runs
+     * the network lookup; the browser preview asks the device. Optional, so
+     * older bridges and test doubles without it stay valid.
+     */
+    refineLocation?(): Promise<SystemSnapshotResult>;
   };
   shell: {
     /** Summon/dismiss the main panel (floating orb + tray + hotkey entry point). */

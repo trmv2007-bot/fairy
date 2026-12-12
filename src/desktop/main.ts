@@ -23,6 +23,8 @@ import { ModelGateway, type PoolAttemptEvent } from '../providers/gateway.js';
 import { ChatService, type ToolActivityEvent } from './chat.js';
 import { BrokerClient, BrokerClientError } from '../native/broker-client.js';
 import { ToolRegistry, buildSystemSnapshot, type SystemDeps, type SystemSnapshot } from '../system/tools.js';
+import { lookupNetworkLocation, resetLocationCache } from '../system/location.js';
+import { searchWeb, fetchPage } from '../system/web.js';
 import { runDoctor, formatReport } from './doctor.js';
 import type { BrokerStateEvent, ChatChunkEvent, PersistedConfigWire, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
 
@@ -35,13 +37,13 @@ let quitting = false;
 
 export function createWindow(): BrowserWindow {
   mainWindow = new BrowserWindow({
-    width: 520,
-    height: 780,
-    minWidth: 360,
-    minHeight: 520,
+    width: 1180,
+    height: 800,
+    minWidth: 760,
+    minHeight: 560,
     show: false,
     title: 'Fairy',
-    backgroundColor: '#04070a',
+    backgroundColor: '#02040b',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -102,8 +104,8 @@ app.on('web-contents-created', (_event, contents) => {
 function createOrbWindow(): void {
   if (orbWindow !== null) return;
   orbWindow = new BrowserWindow({
-    width: 132,
-    height: 120,
+    width: 224,
+    height: 224,
     frame: false,
     transparent: true,
     resizable: false,
@@ -351,6 +353,10 @@ const systemDeps: SystemDeps = {
     }),
   roots: () => [os.homedir()],
   now: () => Date.now(),
+  // Internet hands (v1.1). The fetch implementation is injected here so the
+  // tool layer stays electron-free and unit-testable without a network.
+  webSearch: (query: string) => searchWeb(query, globalThis.fetch),
+  webFetch: (url: string) => fetchPage(url, globalThis.fetch),
 };
 const toolRegistry = new ToolRegistry(systemDeps);
 
@@ -518,12 +524,26 @@ ipcMain.handle('shell:togglePanel', (): { ok: boolean } => {
 });
 
 // Real device readout for the Status HUD — every value measured, none invented.
-ipcMain.handle('system:snapshot', (): { ok: boolean; snapshot?: SystemSnapshot; error?: string } => {
+// Location is an IP lookup with a 30-minute cache; if the network is absent the
+// fix degrades to the system timezone and says so.
+async function readSystemSnapshot(): Promise<{ ok: boolean; snapshot?: SystemSnapshot; error?: string }> {
   try {
-    return { ok: true, snapshot: buildSystemSnapshot(systemDeps) };
+    const measured = buildSystemSnapshot(systemDeps);
+    const location = await lookupNetworkLocation({ fetch: globalThis.fetch });
+    return { ok: true, snapshot: { ...measured, location } };
   } catch (err) {
     return { ok: false, error: `snapshot failed: ${err instanceof Error ? err.message : String(err)}` };
   }
+}
+
+ipcMain.handle('system:snapshot', async (): Promise<{ ok: boolean; snapshot?: SystemSnapshot; error?: string }> => {
+  return readSystemSnapshot();
+});
+
+// Explicit refresh: forget the cached network fix and measure again.
+ipcMain.handle('system:refineLocation', async (): Promise<{ ok: boolean; snapshot?: SystemSnapshot; error?: string }> => {
+  resetLocationCache();
+  return readSystemSnapshot();
 });
 
 ipcMain.handle('settings:saveProvider', (_event, raw: unknown): SettingsResult => {

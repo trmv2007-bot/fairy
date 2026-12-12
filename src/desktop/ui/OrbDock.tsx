@@ -1,9 +1,9 @@
-// Floating orb dock (v0.6): the whole renderer of the borderless orb window.
-// The window is transparent; this view draws only the eye, mirrors runtime
-// state live (broadcast reaches every window), and summons the panel on click.
-// The container is a drag region so the eye can be parked anywhere on screen.
+// Floating sigil dock (v0.7): the whole renderer of the borderless projection
+// window. Transparent, always-on-top, draggable; clicking the sigil summons the
+// console. State mirrors the main window live over the shared broadcast.
 import React, { useEffect, useState } from 'react';
-import { Orb, type OrbState } from './Orb.js';
+import { HoloCore } from './HoloCore.js';
+import type { OrbState } from './types.js';
 
 export function OrbDock(): React.ReactElement {
   const [state, setState] = useState<OrbState>('idle');
@@ -14,18 +14,16 @@ export function OrbDock(): React.ReactElement {
   return (
     <div
       className="f-orb-dock"
-      style={{
-        width: '100vw', height: '100vh', display: 'flex',
-        alignItems: 'center', justifyContent: 'center',
-        WebkitAppRegion: 'drag',
-      } as React.CSSProperties}
+      style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
     >
-      <div style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-        <Orb
+      <div className="f-dock-core" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+        <HoloCore
           state={state}
+          compact
           label="dock"
           onClick={() => { void window.fairy.shell.togglePanel(); }}
         />
+        <span className="f-dock-badge">Fairy · tap to interface</span>
       </div>
     </div>
   );

@@ -8,7 +8,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tests.json",
-    "build": "tsc && vite build",
+    "build": "tsc && vite build --base=./",
     "build:main": "tsc",
     "build:ui": "vite build",
     "test": "npm run typecheck && npm run test:unit && npm run test:integration && npm run test:security",

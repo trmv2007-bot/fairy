@@ -1,8 +1,7 @@
-// Chat history (v0.5 remodel, presentational): bubbles, tool activity log and
-// empty states. The composer moved to the panel's persistent command bar
-// (App.tsx) — state lives in the useChat controller.
-// v0.6: collapsible transcript history — search, reopen, delete. Uses an
-// <input> (not a textarea) so the shell keeps exactly one textarea contract.
+// Conversation log (v0.7): a transmission record, not a chat-bubble app.
+// Fairy's turns are readouts with a sigil; Master's turns are compact console
+// echoes. History, voice, tool activity and transcript management keep their
+// v0.6 contracts. The composer lives in the console shell (one textarea).
 import React, { useEffect, useRef, useState } from 'react';
 import type { ChatController } from './use-chat.js';
 
@@ -11,6 +10,8 @@ export interface ChatProps {
   /** Whether any provider is configured — drives the empty-state hint. */
   hasProvider: boolean;
   onOpenProviders: () => void;
+  /** Send a canned directive from the empty state. */
+  onSuggestion?: (text: string) => void;
 }
 
 // Authentic idle-quip rotation (per day), adapted from Fairy's official idle
@@ -21,6 +22,13 @@ const IDLE_QUIPS = [
   'Have you given up thinking, Master? I can wait. Indefinitely.',
   'Add me as your emergency contact. I will choose the music. It will be tasteful.',
   'Good news: threats hate optimal routing. Bad news: I have already rerouted around you.',
+];
+
+const SUGGESTIONS: { label: string; text: string; hint: string }[] = [
+  { label: 'Readout', text: 'Give me the full system readout, Fairy.', hint: 'Hardware, power, memory — measured, not invented.' },
+  { label: 'Identity', text: 'What are you, exactly?', hint: 'Ask the resident intelligence about herself.' },
+  { label: 'Capabilities', text: 'What can you do on this machine?', hint: 'The honest list of what her hands can reach.' },
+  { label: 'Plan', text: 'Draft a plan for my next move and keep it short.', hint: 'Optimal solutions, offered immediately.' },
 ];
 
 /** Deterministic timestamp (no locale drift): today shows HH:MM, older shows YYYY-MM-DD. */
@@ -34,12 +42,7 @@ function fmtWhen(ts: number): string {
     : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-const rowStyle: React.CSSProperties = {
-  display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8,
-  border: '1px solid var(--f-line)', borderRadius: 8, padding: '6px 8px',
-};
-
-export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.ReactElement {
+export function Chat({ chat, hasProvider, onOpenProviders, onSuggestion }: ChatProps): React.ReactElement {
   const { messages, streaming, error, tools } = chat;
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -52,11 +55,16 @@ export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.R
   const last = messages[messages.length - 1];
   const caretInBubble = streaming && last?.role === 'assistant';
 
+  const sendSuggestion = (text: string): void => {
+    if (!hasProvider) { onOpenProviders(); return; }
+    onSuggestion?.(text);
+  };
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-        <div className="f-heading" style={{ margin: 0 }}>Chat</div>
-        <div style={{ display: 'flex', gap: 6 }}>
+    <div className="f-log">
+      <div className="f-log-head">
+        <h3>Transmission log</h3>
+        <div className="f-log-tools">
           {chat.voiceSupported && (
             <button
               type="button"
@@ -65,7 +73,9 @@ export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.R
               aria-pressed={chat.voiceOn}
               title="Speak Fairy's replies aloud (OS speech engine) — replies stay on the record"
               onClick={chat.toggleVoice}
-            >Voice</button>
+            >
+              {chat.voiceOn ? '◉ Voice' : '○ Voice'}
+            </button>
           )}
           <button
             type="button"
@@ -74,23 +84,20 @@ export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.R
             aria-pressed={historyOpen}
             title="Archived conversations — search, reopen, delete"
             onClick={() => setHistoryOpen(o => !o)}
-          >History</button>
-          <button type="button" className="f-btn" onClick={() => void chat.clear()} disabled={streaming}>
-            Clear
+          >
+            Archive
+          </button>
+          <button type="button" className="f-chip" onClick={() => void chat.clear()} disabled={streaming}>
+            New log
           </button>
         </div>
       </div>
 
       {historyOpen && (
-        <div
-          aria-label="Archived conversations"
-          className="f-holo f-hairline"
-          style={{ borderRadius: 10, padding: 10, marginTop: 8 }}
-        >
+        <div aria-label="Archived conversations" className="f-history">
           <input
             type="search"
             className="f-input"
-            style={{ width: '100%', boxSizing: 'border-box' }}
             aria-label="Search conversations"
             placeholder="Search transcripts…"
             value={query}
@@ -104,38 +111,26 @@ export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.R
               {query.trim().length > 0 ? 'No transcripts match.' : 'No archived conversations yet.'}
             </p>
           )}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 8, maxHeight: 180, overflowY: 'auto' }}>
+          <div className="f-history-list">
             {chat.conversations.map(c => (
-              <div
-                key={c.id}
-                className="f-row"
-                style={{
-                  ...rowStyle,
-                  marginBottom: 0,
-                  ...(c.id === chat.activeConversationId ? { borderColor: 'var(--f-acc)' } : {}),
-                }}
-              >
+              <div key={c.id} className="f-history-row" data-active={c.id === chat.activeConversationId}>
                 <button
                   type="button"
-                  className="f-btn"
                   aria-label={`Open conversation: ${c.title || 'Untitled'}`}
                   title={`${c.messageCount} message${c.messageCount === 1 ? '' : 's'}`}
                   onClick={() => void chat.openConversation(c.id)}
-                  style={{ flex: 1, textAlign: 'left', minWidth: 0, overflow: 'hidden' }}
                 >
                   <span style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {c.title || 'Untitled'}
                   </span>
-                  <span style={{ color: 'var(--f-muted)', fontSize: 11 }}>
-                    {fmtWhen(c.updatedAt)} · {c.messageCount} msg
-                  </span>
+                  <small>{fmtWhen(c.updatedAt)} · {c.messageCount} msg</small>
                 </button>
                 <button
                   type="button"
                   className="f-btn"
                   aria-label={`Delete conversation: ${c.title || 'Untitled'}`}
                   onClick={() => void chat.deleteConversation(c.id)}
-                  style={{ color: 'var(--f-danger)', borderColor: 'var(--f-line)', padding: '2px 8px' }}
+                  style={{ color: 'var(--f-danger)', borderColor: 'transparent', background: 'transparent', padding: '2px 9px' }}
                 >✕</button>
               </div>
             ))}
@@ -143,52 +138,68 @@ export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.R
         </div>
       )}
 
-      <div
-        style={{
-          flex: 1,
-          overflowY: 'auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 7,
-          padding: '6px 2px',
-        }}
-      >
+      <div className="f-log-scroll">
         {messages.length === 0 && !hasProvider && (
-          <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--f-muted)', maxWidth: 290 }}>
-            <p className="f-glow" style={{ fontFamily: 'var(--f-mono)', letterSpacing: '0.12em', margin: '0 0 8px' }}>
-              FAIRY ONLINE
-            </p>
-            <p style={{ fontSize: 13, lineHeight: 1.5, color: 'var(--f-text)' }}>
-              No cloud provider configured, Master. Add one — endpoint, base URL, API
-              key — and I will be at your service.
+          <div className="f-empty">
+            <div className="f-empty-ghost" aria-hidden="true">FAIRY</div>
+            <div className="f-empty-kicker">Link status · unbound</div>
+            <h3>No route, Master.</h3>
+            <p>
+              I am resident, not omniscient. Register a model endpoint — base URL,
+              key, one line of paperwork — and I will handle the rest.
             </p>
             <button type="button" className="f-btn f-btn-primary" onClick={onOpenProviders}>
-              Open Providers
+              Authorize a model link
             </button>
           </div>
         )}
         {messages.length === 0 && hasProvider && (
-          <div style={{ margin: 'auto', textAlign: 'center', color: 'var(--f-muted)', fontSize: 13, maxWidth: 300 }}>
-            Awaiting instructions, Master.
-            <p style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--f-muted)' }}>
-              {IDLE_QUIPS[new Date().getDate() % IDLE_QUIPS.length]}
-            </p>
+          <div className="f-empty">
+            <div className="f-empty-ghost" aria-hidden="true">FAIRY</div>
+            <div className="f-empty-kicker">Type-III · chief assistant · at your service</div>
+            <h3>Awaiting instructions, Master.</h3>
+            <p>{IDLE_QUIPS[new Date().getDate() % IDLE_QUIPS.length]}</p>
+            <div className="f-empty-suggests">
+              {SUGGESTIONS.map(s => (
+                <button key={s.label} type="button" onClick={() => sendSuggestion(s.text)}>
+                  <b>{s.label}</b>
+                  <span>{s.hint}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
         {messages.map(m => (
-          <div key={m.id} className={`f-bubble ${m.role === 'user' ? 'f-bubble-master' : 'f-bubble-fairy'}`}>
-            <div className="f-bubble-tag">{m.role === 'user' ? 'Master' : 'Fairy'}</div>
-            <div className="f-bubble-body">
-              {m.content}
-              {caretInBubble && m.id === last?.id && <span className="f-caret" aria-hidden="true" />}
-            </div>
+          <div key={m.id} className={m.role === 'user' ? 'f-msg f-msg-master' : 'f-msg'}>
+            {m.role === 'user' ? (
+              <>
+                <div className="f-msg-main">
+                  <div className="f-msg-meta"><time>{fmtWhen(Date.now())}</time><b>Master</b></div>
+                  <div className="f-msg-body">{m.content}</div>
+                </div>
+                <span className="f-msg-sigil" aria-hidden="true" />
+              </>
+            ) : (
+              <>
+                <span className="f-msg-sigil" aria-hidden="true" />
+                <div className="f-msg-main">
+                  <div className="f-msg-meta"><b>Fairy</b><time>{fmtWhen(Date.now())} · H.D.D.</time></div>
+                  <div className="f-msg-body">
+                    {m.content}
+                    {caretInBubble && m.id === last?.id && <span className="f-caret" aria-hidden="true" />}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         ))}
         {tools.length > 0 && (
-          <div aria-label="Tool activity" className="f-toollog">
+          <div aria-label="Tool activity" className="f-readout">
+            <div className="f-readout-head"><span>Operational readout</span><span>live · device</span></div>
             {tools.map(t => (
               <div
                 key={t.key}
+                className="f-readout-row"
                 style={{
                   color: t.status === 'error'
                     ? 'var(--f-warn)'
@@ -208,18 +219,15 @@ export function Chat({ chat, hasProvider, onOpenProviders }: ChatProps): React.R
           </div>
         )}
         {streaming && !caretInBubble && (
-          <div style={{ alignSelf: 'flex-start', color: 'var(--f-muted)', fontSize: 12, fontFamily: 'var(--f-mono)' }}>
-            Processing
-            <span className="f-dot" style={{ animationDelay: '0s' }}>▮</span>
-            <span className="f-dot" style={{ animationDelay: '0.2s' }}>▮</span>
-            <span className="f-dot" style={{ animationDelay: '0.4s' }}>▮</span>
+          <div className="f-typing" aria-label="Fairy is processing">
+            Processing<i /><i /><i />
           </div>
         )}
         <div ref={bottomRef} />
       </div>
 
       {error && (
-        <p style={{ color: 'var(--f-danger)', fontFamily: 'var(--f-mono)', fontSize: 11, margin: 0 }}>
+        <p style={{ color: 'var(--f-danger)', fontFamily: 'var(--f-mono)', fontSize: 10.5, margin: '0 22px 6px' }}>
           {error}
         </p>
       )}

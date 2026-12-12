@@ -18,6 +18,8 @@
 // so the whole layer is unit-testable under plain Node.
 import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
+import type { LocationFix } from './location.js';
+import { systemTimezone } from './location.js';
 import path from 'node:path';
 import type { CloudToolSpec } from '../providers/cloud.js';
 
@@ -80,6 +82,10 @@ export interface SystemDeps {
   ): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }>;
   /** Absolute roots Fairy may read/open within (default: Master's home). */
   roots(): string[];
+  /** Live web search; resolves to the evidence block (see system/web.ts). */
+  webSearch(query: string): Promise<string>;
+  /** Read one public page; resolves to a labelled text extract. */
+  webFetch(url: string): Promise<string>;
   now(): number;
 }
 
@@ -271,6 +277,41 @@ const SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'web_search',
+    label: 'web search',
+    risk: 'read',
+    description:
+      'Search the live internet for current or post-training facts. Returns recent news items ' +
+      '(title, publisher, date, link) from Google News and encyclopedic matches from Wikipedia, ' +
+      'stamped with the retrieval time. The query text leaves this machine to reach a public index. ' +
+      'Use whenever the answer may have changed since your training data, then cite publisher and date.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'search terms', minLength: 1, maxLength: 200 },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'web_fetch',
+    label: 'page read',
+    risk: 'read',
+    description:
+      'Fetch one public http(s) page and return its readable text with scripts and markup stripped ' +
+      '(capped at roughly 6KB). Use after web_search to read a specific source, or on a URL Master named. ' +
+      'Private, loopback and local destinations are refused.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'absolute http(s) URL', minLength: 8, maxLength: 2000 },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 // ── Registry ────────────────────────────────────────────────────────────────
@@ -362,6 +403,8 @@ export class ToolRegistry {
         case 'net_diagnostics': return await this.netDiagnostics(args, started);
         case 'shell_open': return await this.shellOpen(args, started);
         case 'command_run': return await this.commandRun(args, ctx, started);
+        case 'web_search': return await this.webSearchTool(args, started);
+        case 'web_fetch': return await this.webFetchTool(args, started);
         default: throw new Error(`unhandled tool '${name}'`);
       }
     } catch (e) {
@@ -634,6 +677,32 @@ export class ToolRegistry {
       started,
     );
   }
+
+  // ── Internet ───────────────────────────────────────────────────────────────
+
+  private async webSearchTool(args: Record<string, unknown>, started: number): Promise<ToolExecResult> {
+    const query = this.str(args, 'query', 200);
+    const startedAt = Date.now();
+    const evidence = await this.deps.webSearch(query);
+    return result(
+      true,
+      { query, retrievedAt: new Date(this.deps.now()).toISOString(), evidence },
+      `web search · ${capString(query, 60)} · ${Date.now() - startedAt}ms`,
+      started,
+    );
+  }
+
+  private async webFetchTool(args: Record<string, unknown>, started: number): Promise<ToolExecResult> {
+    const url = this.str(args, 'url', 2000);
+    const startedAt = Date.now();
+    const page = await this.deps.webFetch(url);
+    return result(
+      true,
+      { url, retrievedAt: new Date(this.deps.now()).toISOString(), text: page },
+      `page read · ${capString(url, 60)} · ${Date.now() - startedAt}ms`,
+      started,
+    );
+  }
 }
 
 // ── HUD snapshot (real device readout for the Status tab) ───────────────────
@@ -654,12 +723,31 @@ export interface SystemSnapshot {
   networkInterfaces: number;
   runtime: { node: string; electron: string; chrome: string };
   generatedAt: string;
+
+  // ── Optional provenance / browser-only facts (v0.8) ─────────────────────
+  /** 'electron' = measured by the main process; 'browser' = reported by the page. */
+  source?: 'electron' | 'browser';
+  /** Renderer string, when the platform exposes one (browser preview). */
+  gpu?: string;
+  screen?: { width: number; height: number; dpr: number };
+  timezone?: string;
+  locale?: string;
+  /** True when memory is a browser-capped estimate, not an exact total. */
+  memoryApproximate?: boolean;
+  /** True when uptime is page/session time rather than OS uptime. */
+  uptimeIsSession?: boolean;
+  storageQuotaMb?: number;
+  storageUsageMb?: number;
+  connection?: string;
+  /** Real-world place, with its provenance. Absent until measured. */
+  location?: LocationFix;
 }
 
 export function buildSystemSnapshot(deps: SystemDeps): SystemSnapshot {
   const cpus = os.cpus();
   const ifaces = os.networkInterfaces();
   const activeIfaces = Object.entries(ifaces).filter(([, addrs]) => (addrs ?? []).some(a => !a.internal)).length;
+  const timezone = systemTimezone();
   return {
     platform: process.platform,
     os: `${os.type()} ${os.release()}`,
@@ -676,5 +764,8 @@ export function buildSystemSnapshot(deps: SystemDeps): SystemSnapshot {
     networkInterfaces: activeIfaces,
     runtime: deps.versions(),
     generatedAt: new Date().toISOString(),
+    source: 'electron',
+    ...(timezone !== null ? { timezone } : {}),
+    locale: Intl.DateTimeFormat().resolvedOptions().locale,
   };
 }

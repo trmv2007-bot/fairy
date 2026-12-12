@@ -1,0 +1,9 @@
+Bundled typefaces are licensed under the SIL Open Font License 1.1.
+
+Chakra Petch — Copyright 2018 The Chakra Petch Project Authors
+(https://github.com/cadsonpereira/chakrapetch)
+
+IBM Plex Sans / IBM Plex Mono — Copyright 2017 IBM Corporation
+(https://github.com/IBM/plex)
+
+Full license: https://openfontlicense.org
