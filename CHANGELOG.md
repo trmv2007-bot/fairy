@@ -3,6 +3,63 @@
 All notable changes to Fairy. Format loosely follows Keep a Changelog;
 version numbers are milestone tags, not semver promises.
 
+## [1.3.2] — Her reply is always visible — 2026-12-13
+
+### Fixed
+- The keyless preview upstream answers **429 `RATE_LIMITED`** when a second
+  message arrives while the first reply is still streaming ("one request at a
+  time per IP"). `handleChat` treated any non-OK response as fatal: it emitted
+  `{error}`, ended the stream, and no assistant message was ever created — so
+  the log looked as if Fairy had ignored Master.
+- `streamOnce` now retries a busy upstream up to four times with short backoff
+  (1.2 s, 3 s, 6 s), honouring `Retry-After` when present. 402/408/425/429/5xx
+  raise `UpstreamBusyError`; genuine failures (400, bad model) still fail once.
+- When retries run out, `busyReply` streams an honest reply *as her answer*,
+  naming the limit and the wait, instead of leaving an empty turn. Errors that
+  were never about the model say so and confirm nothing was sent.
+- The preview bridge no longer downgrades to simulation after one dropped
+  request; it stays on the live link, keeps any partial text, and appends her
+  explanation so a failed send still produces a bubble.
+- `tests/unit/preview-retry.test.ts` (retry, exhaustion, no-retry-on-400,
+  wording) and `tests/unit/chat-log.test.tsx` (both turns render, failure note
+  does not replace the log).
+
+## [1.3.1] — Process strip — 2026-12-13
+
+### Added
+- `ProcessStrip` above the composer: phase, last three steps, elapsed clock and
+  queued steers, so a long turn is never a frozen window.
+
+### Fixed
+- The preview's `steer` guard was inverted (accepted only after a turn ended);
+  it is now gated on an active turn and surfaced as a steer step.
+
+## [1.3.0] — Steering, tasks, research, browser — 2026-12-13
+
+### Added
+- `ChatService.steer()` — mid-turn correction injected at the next model
+  boundary (max 5 queued, 1 000 chars), journaled as `chat.steer`.
+- `TurnStep` feed over `chat:step`: route / think / tool / steer / answer /
+  done / stopped, with elapsed time.
+- `AgentAvatar` — 54 px presence sigil showing the phase, expandable into the
+  step log.
+- `TaskStore` + `TaskRunner` — durable SQLite FIFO queue, one task at a time,
+  refuses to start during a turn, halts on first failure; `tasks:*` IPC and the
+  Tasks tab. Preview uses the same shape backed by localStorage.
+- `deepResearch` — three deterministic angles, dedupe by title, read up to two
+  encyclopedic pages, labelled brief; exposed as the `research` tool.
+- `browsePage` + reader-mode Browser tab with real links and a visible click
+  cursor; `browse:open` IPC.
+- `/tasks`, `/browse`, `/research`; tool count 13.
+
+## [1.2.0] — Cancellation and reminders — 2026-12-12
+
+### Added
+- `ChatService.cancel()` with `AbortSignal` threaded through the gateway into
+  `CloudProvider.post`; partial text is kept and journaled as `chat.cancelled`.
+- `ReminderStore` + `ReminderService` (15 s unref'd tick, late-fires once) and
+  the `reminder` tool, `/remind` and `/reminders`.
+
 ## [1.1.0] — Internet hands in the packaged app — 2026-12-12
 
 ### Added

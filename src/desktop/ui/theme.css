@@ -809,3 +809,13 @@ html.f-orb-view .f-scanlines { display: none; }
 .f-process-steps li small { color: var(--f-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .f-process-queue { list-style: none; margin: 2px 0 0; padding: 4px 0 0; border-top: 1px dashed var(--f-line); display: flex; flex-direction: column; gap: 2px; }
 .f-process-queue li { font-size: 10px; color: var(--f-warn); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Log/composer balance (v1.3.2) ────────────────────────────────────────
+   The composer carries suggestions, the process strip and a note. On short
+   panels that could squeeze the transcript to nothing, which reads as "the
+   message vanished". The log now keeps a floor and the composer a ceiling. */
+.f-log { min-height: 132px; }
+.f-composer-wrap { max-height: 46vh; overflow-y: auto; overscroll-behavior: contain; }
+@media (max-height: 760px) {
+  .f-suggests { display: none; }
+}

@@ -178,8 +178,72 @@ export function needsLiveSearch(text) {
   return true;
 }
 
-/** One streamed completion without tools; returns the full text. */
-async function streamOnce({ url, model, systemPrompt, history }) {
+/**
+ * The upstream said "not now" rather than "no": 402 quota, 429 concurrency,
+ * 5xx weather. These are worth retrying, and the UI must hear about them
+ * instead of being handed an empty stream.
+ */
+export class UpstreamBusyError extends Error {
+  constructor(status, detail = '') {
+    super(`upstream ${status}${detail === '' ? '' : `: ${detail}`}`);
+    this.name = 'UpstreamBusyError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+const BUSY_STATUSES = new Set([402, 408, 425, 429, 500, 502, 503, 504, 522, 524]);
+const STREAM_RETRY_DELAYS_MS = [1_200, 3_000, 6_000];
+
+function retryAfterMs(response) {
+  const raw = response.headers.get('retry-after');
+  if (raw === null) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1_000, 30_000);
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(0, Math.min(at - Date.now(), 30_000)) : 0;
+}
+
+/** Read a short error body so a retry decision can be explained to Master. */
+async function busyDetail(response) {
+  try {
+    const text = await response.text();
+    const parsed = JSON.parse(text);
+    const message = parsed?.error?.message ?? parsed?.message ?? '';
+    const code = parsed?.error?.code ?? '';
+    return [code, message].filter(Boolean).join(' — ').slice(0, 200);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Turn a failed link into something Fairy would actually say. Exported so the
+ * wording is tested directly rather than inferred from a stream.
+ */
+export function busyReply(err) {
+  const message = String(err?.message ?? '');
+  const status = err instanceof UpstreamBusyError ? err.status : Number((/^upstream (\d+)/.exec(message) ?? [])[1] ?? 0);
+  const detail = err instanceof UpstreamBusyError ? err.detail : '';
+  const busy = err instanceof UpstreamBusyError || /^upstream (402|408|425|429|5\d\d)/.test(message);
+  if (!busy) {
+    return `The preview link failed before answering: ${message === '' ? 'no detail was returned' : message}. Nothing was sent to a model, so resending is safe.`;
+  }
+  const stillRunning = detail.includes('still running');
+  const heading = stillRunning
+    ? 'The preview link is still finishing my previous reply — it answers one request at a time per address, and this one arrived mid-sentence.'
+    : status === 402
+      ? 'The preview link refused the turn: its free tier allows about one reply a minute per address, and this one came early.'
+      : 'The preview link refused the turn: its free tier is busy right now.';
+  return [
+    heading,
+    '',
+    'Your message is in the log and nothing was lost. Send it again in about 45 seconds and I will answer properly; link a provider key in Providers for turns that do not queue behind each other.',
+  ].join('\n');
+}
+
+/** One completion attempt; throws UpstreamBusyError when a retry is worth it. */
+async function streamAttempt({ url, model, systemPrompt, history }) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
@@ -192,7 +256,15 @@ async function streamOnce({ url, model, systemPrompt, history }) {
     }),
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
-  if (!response.ok || !response.body) throw new Error(`upstream ${response.status}`);
+  if (!response.ok || !response.body) {
+    const detail = await busyDetail(response);
+    if (BUSY_STATUSES.has(response.status)) {
+      const busy = new UpstreamBusyError(response.status, detail);
+      busy.retryAfterMs = retryAfterMs(response);
+      throw busy;
+    }
+    throw new Error(`upstream ${response.status}${detail === '' ? '' : `: ${detail}`}`);
+  }
   const decoder = new TextDecoder();
   let buffer = '';
   let text = '';
@@ -212,6 +284,30 @@ async function streamOnce({ url, model, systemPrompt, history }) {
     }
   }
   return text;
+}
+
+/**
+ * Streamed completion with bounded retry. The keyless upstream serves one
+ * request per IP, so a second send while the first is still finishing comes
+ * back 429; a short wait is usually enough. After four attempts the caller
+ * turns the failure into a sentence Master can read.
+ */
+export async function streamOnce(args) {
+  let lastError;
+  for (let attempt = 0; attempt <= STREAM_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await streamAttempt(args);
+    } catch (err) {
+      if (!(err instanceof UpstreamBusyError)) throw err;
+      lastError = err;
+      if (attempt === STREAM_RETRY_DELAYS_MS.length) break;
+      // A 402 free-tier limit means "wait about a minute"; a 429 is usually a
+      // few seconds of concurrency. Never sit on a request longer than 8 s.
+      const hinted = err.retryAfterMs > 0 ? err.retryAfterMs : (err.status === 402 ? 8_000 : 0);
+      await new Promise(resolve => setTimeout(resolve, Math.max(STREAM_RETRY_DELAYS_MS[attempt], Math.min(hinted, 8_000))));
+    }
+  }
+  throw lastError;
 }
 
 async function handleChat(req, res) {
@@ -249,6 +345,18 @@ async function handleChat(req, res) {
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
+  /** Type the answer out so the UI streams it rather than dumping a wall. */
+  const emitAnswer = async (text) => {
+    const pieces = text.match(/[\s\S]{1,26}/g) ?? [text];
+    for (const piece of pieces) {
+      send({ delta: piece });
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    send({ text });
+    res.write('data: [DONE]\n\n');
+    res.end();
+  };
+
   try {
     const question = [...history].reverse().find(m => m.role === 'user')?.content ?? '';
     let systemPrompt = buildSystemPrompt(body?.context);
@@ -276,19 +384,18 @@ async function handleChat(req, res) {
         })
       : { text: await streamOnce({ url, model, systemPrompt, history }) };
 
-    // The answer is complete here; chunk it so the UI still types it out like a
-    // stream, rather than dumping a wall of text.
-    const pieces = text.match(/[\s\S]{1,26}/g) ?? [text];
-    for (const piece of pieces) {
-      send({ delta: piece });
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    send({ text });
-    res.write('data: [DONE]\n\n');
-    res.end();
+    await emitAnswer(text);
   } catch (err) {
-    send({ error: err instanceof Error ? err.message : 'preview link failed' });
-    res.end();
+    // A throttled upstream used to end the stream here, which looked exactly
+    // like Fairy ignoring Master: no bubble, no text, just nothing. Say it in
+    // her voice instead, as a reply, so the log always shows an answer.
+    const text = busyReply(err);
+    try {
+      await emitAnswer(text);
+    } catch {
+      send({ error: err instanceof Error ? err.message : 'preview link failed' });
+      res.end();
+    }
   }
 }
 

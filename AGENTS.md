@@ -116,3 +116,10 @@ Working notes: decisions, traps, and what is verified.
   earlier session; they block a `::` bind but not `0.0.0.0`, which is why the
   dev server is started with `--host 0.0.0.0`. `.freecode/portclear.py <ports>`
   frees a port by listening-socket ownership (never by process name).
+- v1.3.2: a failed model call must still produce a message in the log. The
+  keyless preview upstream serves one request per IP and returns 429 while the
+  previous reply streams; `streamOnce` retries busy statuses four times, and
+  `busyReply` streams an honest explanation as her answer when retries run out.
+  Never end `/api/chat` with only `{error}` — an empty turn reads as being
+  ignored. The preview bridge also stays on the live link after a drop instead
+  of silently switching to simulation.

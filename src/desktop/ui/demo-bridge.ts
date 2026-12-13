@@ -415,10 +415,21 @@ export function installDemoBridge(): void {
               ? { ok: false, cancelled: true, partial: built, error: 'stopped' }
               : { ok: true, message: assistant, model: liveModel || 'preview-link', conversationId };
           } catch (err) {
-            emitState('error');
             const reason = err instanceof Error ? err.message : 'preview link failed';
-            setMode('simulation');
-            return { ok: false, error: `Live route failed (${reason}). Falling back to simulation; nothing was sent to your devices.` };
+            // A dropped or throttled request is transient. Stay on the live link
+            // and answer in the log, because "no bubble" reads as being ignored.
+            const said = built.trim();
+            const content = said !== ''
+              ? said
+              : `The link dropped before I answered (${reason}). Your message is in the log — send it again and I will retry; nothing was lost.`;
+            const assistant: ChatMessageWire = { id: messageId, role: 'assistant', content };
+            messages = [...messages, assistant];
+            persist();
+            emitStep(messageId, 'stopped');
+            turnActive = false;
+            pendingSteers.length = 0;
+            emitState('idle');
+            return { ok: false, error: `Live route failed (${reason}). The message above is mine, not the model's.` };
           }
         }
 
