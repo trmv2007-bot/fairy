@@ -220,6 +220,7 @@ export class ModelGateway {
     needsVision = false,
     onChunk?: (delta: string) => void,
     tools?: CloudToolSpec[],
+    signal?: AbortSignal,
   ): Promise<CloudCompletion> {
     if (!this.secretResolver) throw new CloudRouteError('gateway has no secret resolver configured');
     const candidates = this.candidatesFor(dataScopes, needsVision);
@@ -244,7 +245,7 @@ export class ModelGateway {
       try {
         const apiKey = this.resolveKey(provider);
         const toolsOpt = tools !== undefined && tools.length > 0 ? { tools } : {};
-        const opts = { apiKey, ...toolsOpt };
+        const opts = { apiKey, ...toolsOpt, ...(signal !== undefined ? { signal } : {}) };
         const result = chunkTap === undefined
           ? await provider.chat(messages, opts)
           : await provider.chatStream(messages, opts, chunkTap);

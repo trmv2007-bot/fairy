@@ -86,6 +86,12 @@ export interface SystemDeps {
   webSearch(query: string): Promise<string>;
   /** Read one public page; resolves to a labelled text extract. */
   webFetch(url: string): Promise<string>;
+  /** Durable reminders (v1.2). Injected so the tool layer stays storage-free. */
+  reminders: {
+    add(text: string, dueAt: number): { id: number; dueAt: number };
+    pending(): { id: number; text: string; dueAt: number }[];
+    cancel(id: number): boolean;
+  };
   now(): number;
 }
 
@@ -312,6 +318,29 @@ const SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'reminder',
+    label: 'reminder',
+    risk: 'act',
+    description:
+      'Set, list or cancel a durable reminder. It survives restarts and fires as an operating-system ' +
+      'notification even when the panel is closed, as long as Fairy is running. Use op:"set" with ' +
+      'either inMinutes (relative) or at (absolute ISO-8601) and a short text. Resolve "in 20 minutes", ' +
+      '"tomorrow at 9" or "at 18:30" into the right field yourself. Use op:"list" before claiming there ' +
+      'are none, and op:"cancel" with the id from a list to remove one.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['set', 'list', 'cancel'], description: 'operation' },
+        text: { type: 'string', description: 'what to be reminded of (op:set)', maxLength: 280 },
+        inMinutes: { type: 'number', description: 'minutes from now (op:set)', minimum: 1, maximum: 525600 },
+        at: { type: 'string', description: 'absolute local ISO-8601 time, e.g. 2026-12-14T09:00 (op:set)' },
+        id: { type: 'number', description: 'reminder id to cancel (op:cancel)' },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 // ── Registry ────────────────────────────────────────────────────────────────
@@ -405,6 +434,7 @@ export class ToolRegistry {
         case 'command_run': return await this.commandRun(args, ctx, started);
         case 'web_search': return await this.webSearchTool(args, started);
         case 'web_fetch': return await this.webFetchTool(args, started);
+        case 'reminder': return await this.reminderTool(args, started);
         default: throw new Error(`unhandled tool '${name}'`);
       }
     } catch (e) {
@@ -676,6 +706,51 @@ export class ToolRegistry {
       `exit ${r.code}${r.timedOut ? ' (timed out)' : ''} · ${capString(command, 40)}`,
       started,
     );
+  }
+
+  // ── Reminders ─────────────────────────────────────────────────────────────
+
+  private async reminderTool(args: Record<string, unknown>, started: number): Promise<ToolExecResult> {
+    const op = this.str(args, 'op', 12);
+    if (op === 'set') {
+      const text = this.str(args, 'text', 280);
+      const now = this.deps.now();
+      const inMinutes = args['inMinutes'];
+      const at = args['at'];
+      let dueAt: number;
+      if (typeof inMinutes === 'number' && Number.isFinite(inMinutes)) {
+        if (inMinutes < 1 || inMinutes > 525600) throw new Error("'inMinutes' must be between 1 and 525600");
+        dueAt = now + Math.round(inMinutes * 60_000);
+      } else if (typeof at === 'string' && at.trim() !== '') {
+        const parsed = Date.parse(at);
+        if (!Number.isFinite(parsed)) throw new Error("'at' is not a parseable ISO-8601 time");
+        dueAt = parsed;
+      } else {
+        throw new Error("op:'set' needs 'inMinutes' or 'at'");
+      }
+      const created = this.deps.reminders.add(text, dueAt);
+      return result(true, {
+        id: created.id,
+        text,
+        dueAt: new Date(created.dueAt).toISOString(),
+        inMinutes: Math.round((created.dueAt - now) / 60_000),
+      }, `reminder #${created.id} · ${capString(text, 48)}`, started);
+    }
+    if (op === 'list') {
+      const pending = this.deps.reminders.pending();
+      return result(true, {
+        count: pending.length,
+        reminders: pending.map(r => ({ id: r.id, text: r.text, dueAt: new Date(r.dueAt).toISOString() })),
+      }, `reminders · ${pending.length} pending`, started);
+    }
+    if (op === 'cancel') {
+      const raw = args['id'];
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) throw new Error("op:'cancel' needs a numeric 'id'");
+      const done = this.deps.reminders.cancel(Math.trunc(raw));
+      return result(done, { id: Math.trunc(raw), cancelled: done },
+        done ? `reminder #${Math.trunc(raw)} cancelled` : `no pending reminder #${Math.trunc(raw)}`, started);
+    }
+    throw new Error(`unknown reminder op '${op}'`);
   }
 
   // ── Internet ───────────────────────────────────────────────────────────────

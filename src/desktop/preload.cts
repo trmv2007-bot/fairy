@@ -6,6 +6,7 @@ import type {
   BrokerStateEvent,
   ChatChunkEvent,
   FairyBridge,
+  ReminderDueEvent,
   RuntimeStateEvent,
   SaveProviderPayload,
   ToolActivityEvent,
@@ -35,6 +36,7 @@ const bridge: FairyBridge = {
   },
   chat: {
     send: (text: string) => ipcRenderer.invoke('chat:send', text),
+    cancel: () => ipcRenderer.invoke('chat:cancel'),
     clear: () => ipcRenderer.invoke('chat:clear'),
     history: (limit?: number) => ipcRenderer.invoke('chat:history', limit),
     search: (query: string) => ipcRenderer.invoke('chat:search', query),
@@ -44,6 +46,7 @@ const bridge: FairyBridge = {
     onState: (cb: (e: RuntimeStateEvent) => void) => subscribe<RuntimeStateEvent>('runtime:state', cb),
     onBrokerState: (cb: (e: BrokerStateEvent) => void) => subscribe<BrokerStateEvent>('broker:state', cb),
     onToolActivity: (cb: (e: ToolActivityEvent) => void) => subscribe<ToolActivityEvent>('chat:tool', cb),
+    onReminder: (cb: (e: ReminderDueEvent) => void) => subscribe<ReminderDueEvent>('chat:reminder', cb),
   },
   system: {
     snapshot: () => ipcRenderer.invoke('system:snapshot'),

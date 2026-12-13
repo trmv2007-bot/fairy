@@ -472,6 +472,12 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--f-cyan); }
 }
 .f-send:hover { filter: brightness(1.12); }
 .f-send:disabled { opacity: 0.35; cursor: default; filter: none; }
+/* Stop: same footprint as Send, but reads as a halt (amber, not the go signal). */
+.f-stop {
+  background: linear-gradient(135deg, var(--f-amber, #f2b134), var(--f-warn, #d9822b));
+  color: var(--f-bg0); font-size: 11px; margin-right: 6px;
+}
+.f-stop:hover { filter: brightness(1.15); }
 
 /* ── Conversation log ──────────────────────────────────────────────────── */
 .f-log { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }

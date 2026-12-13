@@ -224,6 +224,23 @@ export const COMMANDS: CommandSpec[] = [
     local: 'forget',
   },
   {
+    name: 'remind',
+    args: '22:00 dentist',
+    summary: 'Set a durable reminder that fires as a notification',
+    category: 'session',
+    effect: 'model',
+    prompt: (args) => args.trim() === ''
+      ? 'Ask me what to remind you about and when.'
+      : `Set a reminder: ${args.trim()}. Work out the absolute time from my current time and confirm when it will fire.`,
+  },
+  {
+    name: 'reminders',
+    summary: 'List pending reminders',
+    category: 'session',
+    effect: 'model',
+    prompt: () => 'List my pending reminders with their local times.',
+  },
+  {
     name: 'next',
     summary: 'Summarise where we are and give the next optimal move.',
     category: 'session',
@@ -250,6 +267,7 @@ export const WEB_HANDS: Hand[] = [
 export const HANDS: Hand[] = [
   { tool: 'web_search', label: 'Web search', effect: 'read', detail: 'live news + encyclopedia results, dated' },
   { tool: 'web_fetch', label: 'Page read', effect: 'read', detail: 'public http(s) pages reduced to text' },
+  { tool: 'reminder', label: 'Reminders', effect: 'act', detail: 'durable, fires as an OS notification' },
   { tool: 'system_info', label: 'System readout', effect: 'read', detail: 'OS, CPU, memory, uptime, identity' },
   { tool: 'power_status', label: 'Power readout', effect: 'read', detail: 'battery presence, charge, charging state' },
   { tool: 'window_list', label: 'Window sweep', effect: 'read', detail: 'titles and owning processes', broker: true },

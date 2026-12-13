@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { ChatService, type ChatTurn } from '../../src/desktop/chat.js';
+import { ChatCancelledError, ChatService, type ChatTurn } from '../../src/desktop/chat.js';
 import type { ModelGateway } from '../../src/providers/gateway.js';
 import { CloudRouteError } from '../../src/providers/cloud.js';
 import type { CloudChatMessage, CloudCompletion } from '../../src/providers/cloud.js';
@@ -205,5 +205,71 @@ describe('ChatService', () => {
     const before = svc.historySnapshot().length;
     svc.deleteConversation(other.id);
     expect(svc.historySnapshot().length).toBe(before);
+  });
+
+  it('cancel() stops a streaming turn, keeps the partial text and journals it', async () => {
+    let releaseChunk!: () => void;
+    const chunkSent = new Promise<void>(resolve => { releaseChunk = resolve; });
+    const gw = {
+      chat: async (
+        _m: CloudChatMessage[], _s: string[], _v: boolean,
+        onChunk?: (d: string) => void, _t?: unknown, signal?: AbortSignal,
+      ): Promise<CloudCompletion> => {
+        onChunk?.('Half an ans');
+        releaseChunk();
+        await new Promise<never>((_resolve, reject) => {
+          const stop = (): void => reject(new CloudRouteError('request stopped by Master', { kind: 'cancelled' }));
+          if (signal?.aborted === true) stop();
+          else signal?.addEventListener('abort', stop, { once: true });
+        });
+        return { content: 'unreachable', model: 'm' };
+      },
+    } as unknown as ModelGateway;
+    const j = new EventJournalImpl(openInMemoryDatabase());
+    const states: string[] = [];
+    const svc = new ChatService(() => gw, j, {
+      onChunk: () => {},
+      onState: s => states.push(s),
+    });
+
+    const pending = svc.send('go').catch(e => e);
+    await chunkSent;
+    expect(svc.isRunning).toBe(true);
+    expect(svc.cancel()).toBe(true);
+    const outcome = await pending;
+
+    expect(outcome).toBeInstanceOf(ChatCancelledError);
+    expect((outcome as ChatCancelledError).partial).toBe('Half an ans');
+    // The partial answer is kept as a turn, not discarded.
+    expect(svc.historySnapshot().map(t => [t.role, t.content])).toEqual([
+      ['user', 'go'],
+      ['assistant', 'Half an ans'],
+    ]);
+    expect(states.at(-1)).toBe('idle');
+    expect(svc.isRunning).toBe(false);
+    expect(journalEvents(j).map(e => e.type)).toContain('chat.cancelled');
+  });
+
+  it('cancel() is a no-op when no turn is running', () => {
+    const svc = new ChatService(() => null, null, { onChunk: () => {}, onState: () => {} });
+    expect(svc.cancel()).toBe(false);
+  });
+
+  it('refuses a second send until the stopped turn has unwound', async () => {
+    let releaseChunk!: () => void;
+    const chunkSent = new Promise<void>(resolve => { releaseChunk = resolve; });
+    const gw = {
+      chat: async (_m: CloudChatMessage[], _s: string[], _v: boolean, onChunk?: (d: string) => void): Promise<CloudCompletion> => {
+        onChunk?.('x');
+        releaseChunk();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return { content: 'x', model: 'm' };
+      },
+    } as unknown as ModelGateway;
+    const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} });
+    const first = svc.send('one');
+    await chunkSent;
+    await expect(svc.send('two')).rejects.toThrow(/already in flight/);
+    await first;
   });
 });

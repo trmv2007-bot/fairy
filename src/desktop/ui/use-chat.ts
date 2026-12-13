@@ -29,6 +29,8 @@ export interface ChatController {
   activeConversationId: string;
   /** Sends one user message; streams the reply through the controller state. */
   send(text: string): Promise<void>;
+  /** Stops the turn in flight; text already shown is kept. */
+  stop(): Promise<void>;
   /** Archives the live conversation and starts fresh (nothing durable deleted). */
   clear(): Promise<void>;
   /** Reload the conversation list. */
@@ -150,6 +152,9 @@ export function useChat(): ChatController {
           }
           speak(res.message.content, { voice: voicePref.current.voice });
         }
+      } else if (res.cancelled === true) {
+        // Stopped by Master: keep the partial bubble, report no failure.
+        setError(null);
       } else if (!res.ok) {
         setError(res.error ?? 'send failed');
       }
@@ -162,6 +167,10 @@ export function useChat(): ChatController {
       streamingRef.current = false;
     }
   }, [refreshConversations]);
+
+  const stop = useCallback(async () => {
+    try { await window.fairy.chat.cancel(); } catch { /* already finished */ }
+  }, []);
 
   const clear = useCallback(async () => {
     const res = await window.fairy.chat.clear();
@@ -231,7 +240,7 @@ export function useChat(): ChatController {
   }, []);
 
   return {
-    messages, streaming, error, tools, send, clear,
+    messages, streaming, error, tools, send, stop, clear,
     conversations, activeConversationId,
     refreshConversations, openConversation, searchConversations, deleteConversation,
     voiceOn, voiceSupported, toggleVoice,

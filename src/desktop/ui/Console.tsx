@@ -393,7 +393,14 @@ export function Console(props: ConsoleProps): React.ReactElement {
                       </div>
                     )}
 
-                    <form className="f-composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+                    <form
+                      className="f-composer"
+                      onSubmit={(e) => { e.preventDefault(); void submit(); }}
+                      onKeyDown={(e) => {
+                        // Esc stops a running turn, matching the Stop control.
+                        if (e.key === 'Escape' && chat.streaming) { e.preventDefault(); void chat.stop(); }
+                      }}
+                    >
                       <span className="f-composer-prompt" aria-hidden="true">&gt;</span>
                       <textarea
                         ref={textareaRef}
@@ -405,6 +412,17 @@ export function Console(props: ConsoleProps): React.ReactElement {
                         onKeyDown={onKeyDown}
                         disabled={chat.streaming}
                       />
+                      {chat.streaming ? (
+                        <button
+                          type="button"
+                          className="f-send f-stop"
+                          aria-label="Stop"
+                          title="Stop (Esc)"
+                          onClick={() => { void chat.stop(); }}
+                        >
+                          ■
+                        </button>
+                      ) : null}
                       <button type="submit" className="f-send" aria-label="Send" title="Send (Enter)" disabled={chat.streaming || cmd.trim().length === 0}>
                         {chat.streaming ? '…' : '▸'}
                       </button>

@@ -19,6 +19,14 @@ import type { ToolRegistry } from '../system/tools.js';
 
 export type RuntimeState = 'idle' | 'thinking' | 'working' | 'error' | 'paused';
 
+/** Raised when Master stops a turn. Carries whatever text had already arrived. */
+export class ChatCancelledError extends Error {
+  constructor(readonly partial: string) {
+    super('request stopped by Master');
+    this.name = 'ChatCancelledError';
+  }
+}
+
 export interface ChatTurn {
   role: 'user' | 'assistant' | 'tool';
   content: string;
@@ -89,6 +97,11 @@ const CHAT_DATA_SCOPES = ['public', 'internal'];
 export class ChatService {
   private history: ChatTurn[] = [];
   private running = false;
+  /** Set by cancel(); checked between rounds and before every tool call. */
+  private cancelRequested = false;
+  private abortController: AbortController | null = null;
+  /** Text that has already reached the renderer for the current turn. */
+  private streamed = '';
   /** Active transcript (v0.6); null until the first turn of a fresh conversation. */
   private activeConversationId: string | null = null;
 
@@ -103,6 +116,22 @@ export class ChatService {
 
   get isRunning(): boolean {
     return this.running;
+  }
+
+  /**
+   * Stop the turn in flight. Aborts the HTTP stream and prevents any further
+   * tool call, so a stop never starts new work. Text already shown is kept and
+   * persisted as a partial answer. Returns false when nothing was running.
+   *
+   * A tool that is already executing cannot be recalled (spawn has its own
+   * timeout); the stop takes effect at the next boundary.
+   */
+  cancel(): boolean {
+    if (!this.running) return false;
+    this.cancelRequested = true;
+    this.setState('paused');
+    this.abortController?.abort();
+    return true;
   }
 
   historySnapshot(): ChatTurn[] {
@@ -135,6 +164,9 @@ export class ChatService {
     const messageId = 'msg_' + randomUUID();
     this.history.push({ role: 'user', content: text });
     this.running = true;
+    this.cancelRequested = false;
+    this.streamed = '';
+    this.abortController = new AbortController();
     this.ensureConversation();
     this.persist({ role: 'user', content: text });
     this.setState('thinking');
@@ -162,6 +194,7 @@ export class ChatService {
 
       // ── Tool loop: execute, feed results back, ask again (bounded) ──────────
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        if (this.cancelRequested) throw new ChatCancelledError(this.streamed);
         const calls = completion.toolCalls ?? [];
         if (calls.length === 0) break;
         if (!this.tools) break; // registry detached — treat as plain answer
@@ -179,6 +212,7 @@ export class ChatService {
         this.persist({ role: 'assistant', content: completion.content, ...(calls.length > 0 ? { toolCalls: calls } : {}) });
 
         for (const call of calls) {
+          if (this.cancelRequested) throw new ChatCancelledError(this.streamed);
           const spec = this.tools.registry.specs().find(s => s.name === call.name);
           this.emitTool({
             messageId,
@@ -210,6 +244,7 @@ export class ChatService {
           this.persist({ role: 'tool', content: exec.json, toolCallId: call.id });
         }
 
+        if (this.cancelRequested) throw new ChatCancelledError(this.streamed);
         // Last round is sent without tools — the model must now answer in text.
         const roundTools = round + 1 < MAX_TOOL_ROUNDS - 1 ? declarations : [];
         completion = await this.attempt(gateway, baseMessages, roundTools, messageId, markWorking);
@@ -230,11 +265,27 @@ export class ChatService {
       this.setState('idle');
       return { messageId, content, model: completion.model };
     } catch (err) {
+      if (this.cancelRequested) {
+        // Keep what already reached the screen; a partial answer beats silence.
+        const partial = this.streamed.trim();
+        if (partial.length > 0) {
+          this.history.push({ role: 'assistant', content: partial });
+          this.persist({ role: 'assistant', content: partial });
+        }
+        this.journal?.append({
+          type: 'chat.cancelled',
+          payload: { messageId, partialChars: partial.length },
+          acknowledged: true,
+        });
+        this.setState('idle');
+        throw new ChatCancelledError(partial);
+      }
       this.setState('error');
       // Normalize: the renderer only needs the message, not stack traces.
       throw err instanceof CloudRouteError ? err : new Error(err instanceof Error ? err.message : String(err));
     } finally {
       this.running = false;
+      this.abortController = null;
     }
   }
 
@@ -248,8 +299,9 @@ export class ChatService {
   ) {
     return gateway.chat(messages, CHAT_DATA_SCOPES, false, delta => {
       markWorking();
+      this.streamed += delta;
       this.hooks.onChunk(messageId, delta);
-    }, declarations.length > 0 ? declarations : undefined);
+    }, declarations.length > 0 ? declarations : undefined, this.abortController?.signal);
   }
 
   private emitTool(e: ToolActivityEvent): void {

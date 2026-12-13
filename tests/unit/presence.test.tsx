@@ -21,7 +21,7 @@ function controller(): ChatController {
   return {
     messages: [], streaming: false, error: null, tools: [],
     conversations: [], activeConversationId: '',
-    send: async () => {}, clear: async () => {},
+    send: async () => {}, stop: async () => {}, clear: async () => {},
     refreshConversations: async () => {}, openConversation: async () => {},
     searchConversations: async () => {}, deleteConversation: async () => {},
     voiceOn: false, voiceSupported: false, toggleVoice: () => {},

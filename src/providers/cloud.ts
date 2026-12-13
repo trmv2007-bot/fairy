@@ -63,7 +63,7 @@ export interface CloudCompletion {
 }
 
 /** Structured failure class — lets the key pool (v0.4) classify and react. */
-export type CloudErrorKind = 'http' | 'network' | 'timeout' | 'bad-response' | 'config';
+export type CloudErrorKind = 'http' | 'network' | 'timeout' | 'bad-response' | 'config' | 'cancelled';
 
 export class CloudRouteError extends Error {
   /** HTTP status when the provider answered with an error response. */
@@ -180,6 +180,8 @@ export interface CompletionOptions {
   maxTokens?: number;
   /** When present, tools are declared and tool_choice is 'auto'. */
   tools?: CloudToolSpec[];
+  /** Master pressed stop: abort the HTTP exchange instead of waiting it out. */
+  signal?: AbortSignal;
 }
 
 export class CloudProvider {
@@ -363,6 +365,11 @@ export class CloudProvider {
     const url = joinUrl(this.cfg.baseUrl, '/chat/completions');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    // Master's stop and the idle timeout share one controller; whichever fires
+    // first cancels the socket. The listener is removed in `finally`.
+    const abortFromMaster = (): void => controller.abort();
+    if (opts.signal?.aborted === true) controller.abort();
+    else opts.signal?.addEventListener('abort', abortFromMaster, { once: true });
     let res: Response;
     try {
       res = await this.fetchImpl(url, {
@@ -384,14 +391,20 @@ export class CloudProvider {
         signal: controller.signal,
       });
     } catch (err) {
-      const timedOut = err instanceof Error && err.name === 'AbortError';
-      const reason = timedOut ? 'timed out' : 'network error';
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      // A stop is not a failure: name it so the caller can keep the partial
+      // answer instead of reporting "provider request timed out".
+      if (aborted && opts.signal?.aborted === true) {
+        throw new CloudRouteError('request stopped by Master', { kind: 'cancelled' });
+      }
+      const reason = aborted ? 'timed out' : 'network error';
       throw new CloudRouteError(
         `provider request ${reason}: ${this.cfg.endpointId}`,
-        timedOut ? { kind: 'timeout' } : { kind: 'network' },
+        aborted ? { kind: 'timeout' } : { kind: 'network' },
       );
     } finally {
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', abortFromMaster);
     }
     return res;
   }

@@ -92,6 +92,10 @@ export function installDemoBridge(): void {
   let messages: ChatMessageWire[] = loadTranscript().map(t => ({ ...t }));
   const conversations: { id: string; title: string; updatedAt: number; messageCount: number }[] = [];
   const chunkSubs = new Set<(e: ChatChunkEvent) => void>();
+  const reminderSubs = new Set<(e: { id: number; text: string; dueAt: number }) => void>();
+  // Stop support for the preview shell: one turn at a time, cancellable.
+  let cancelled = false;
+  let activeAbort: AbortController | null = null;
   const stateSubs = new Set<(e: RuntimeStateEvent) => void>();
   const brokerSubs = new Set<(e: { online: boolean }) => void>();
   const toolSubs = new Set<(e: { messageId: string; name: string; label: string; status: 'start' | 'ok' | 'error'; durationMs?: number; summary?: string }) => void>();
@@ -246,7 +250,15 @@ export function installDemoBridge(): void {
       },
     },
     chat: {
+      cancel: async (): Promise<SimpleResult> => {
+        if (activeAbort === null && !cancelled) return { ok: false, error: 'nothing is running' };
+        cancelled = true;
+        activeAbort?.abort();
+        emitState('idle');
+        return { ok: true };
+      },
       send: async (text: string): Promise<ChatSendResult> => {
+        cancelled = false;
         if (config.cloudProviders.length === 0) {
           return { ok: false, error: 'No route, Master. Authorize a model link first.' };
         }
@@ -261,7 +273,9 @@ export function installDemoBridge(): void {
           let built = '';
           try {
             const snapshot = await contextSnapshot();
-            const chatSignal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(75_000) : null;
+            activeAbort = new AbortController();
+            const timer = setTimeout(() => activeAbort?.abort(), 75_000);
+            const chatSignal = activeAbort.signal;
             const res = await fetch('/api/chat', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
@@ -280,6 +294,7 @@ export function installDemoBridge(): void {
             const decoder = new TextDecoder();
             let buffer = '';
             for (;;) {
+              if (cancelled) { await reader.cancel().catch(() => undefined); break; }
               const { value, done } = await reader.read();
               if (done) break;
               buffer += decoder.decode(value, { stream: true });
@@ -299,7 +314,16 @@ export function installDemoBridge(): void {
                 }
               }
             }
-            if (built.trim() === '') throw new Error('empty reply from preview link');
+            clearTimeout(timer);
+            const stopNow = cancelled;
+            cancelled = false;
+            activeAbort = null;
+            if (!stopNow && built.trim() === '') throw new Error('empty reply from preview link');
+            const partialText = built.trim();
+            if (stopNow && partialText === '') {
+              emitState('idle');
+              return { ok: false, cancelled: true, partial: '', error: 'stopped' };
+            }
             const assistant: ChatMessageWire = { id: messageId, role: 'assistant', content: built };
             messages = [...messages, assistant];
             persist();
@@ -307,7 +331,9 @@ export function installDemoBridge(): void {
               conversations.unshift({ id: conversationId, title: built.slice(0, 42), updatedAt: Date.now(), messageCount: messages.length });
             }
             emitState('idle');
-            return { ok: true, message: assistant, model: liveModel || 'preview-link', conversationId };
+            return stopNow
+              ? { ok: false, cancelled: true, partial: built, error: 'stopped' }
+              : { ok: true, message: assistant, model: liveModel || 'preview-link', conversationId };
           } catch (err) {
             emitState('error');
             const reason = err instanceof Error ? err.message : 'preview link failed';
@@ -339,9 +365,16 @@ export function installDemoBridge(): void {
         let built = '';
         const chunks = reply.match(/.{1,18}/gs) ?? [reply];
         for (const chunk of chunks) {
+          if (cancelled) break;
           await sleep(22);
           built += chunk;
           for (const cb of chunkSubs) cb({ messageId, delta: chunk });
+        }
+        const wasStopped = cancelled;
+        cancelled = false;
+        if (wasStopped) {
+          emitState('idle');
+          if (built === '') return { ok: false, cancelled: true, partial: '', error: 'stopped' };
         }
         const assistant: ChatMessageWire = { id: messageId, role: 'assistant', content: built };
         messages = [...messages, assistant];
@@ -355,7 +388,9 @@ export function installDemoBridge(): void {
           });
         }
         emitState('idle');
-        return { ok: true, message: assistant, model: 'demo-preview', conversationId };
+        return wasStopped
+          ? { ok: false, cancelled: true, partial: built, error: 'stopped' }
+          : { ok: true, message: assistant, model: 'demo-preview', conversationId };
       },
       clear: async (): Promise<SimpleResult> => {
         messages = [];
@@ -391,6 +426,9 @@ export function installDemoBridge(): void {
         return off;
       },
       onToolActivity: (cb) => subscribe(toolSubs, cb),
+      // The preview has no durable reminders; the subscription exists so the
+      // same UI code runs in both shells.
+      onReminder: (cb) => subscribe(reminderSubs, cb),
     },
     system: {
       snapshot: async (): Promise<{ ok: boolean; snapshot: SystemSnapshot }> => {

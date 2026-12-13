@@ -128,6 +128,16 @@ export interface ChatSendResult {
   model?: string;
   /** Transcript the exchange landed in (v0.6) — '' when persistence is off. */
   conversationId?: string;
+  /** Master stopped the turn; `partial` is the text that had already arrived. */
+  cancelled?: boolean;
+  partial?: string;
+}
+
+/** A reminder that came due while the app was open (v1.2). */
+export interface ReminderDueEvent {
+  id: number;
+  text: string;
+  dueAt: number;
 }
 
 export interface SimpleResult {
@@ -156,6 +166,8 @@ export interface FairyBridge {
   chat: {
     /** Send one user turn; resolves with the final assistant message. Deltas arrive via onChunk. */
     send(text: string): Promise<ChatSendResult>;
+    /** Stop the turn in flight; no further tool call is started after this. */
+    cancel(): Promise<SimpleResult>;
     /** Archives the live conversation and starts fresh — nothing durable is deleted. */
     clear(): Promise<SimpleResult>;
     /** Durable conversation list, newest first. */
@@ -174,6 +186,8 @@ export interface FairyBridge {
     onBrokerState(cb: (e: BrokerStateEvent) => void): () => void;
     /** Subscribe to live tool execution activity (drives the activity chips). */
     onToolActivity(cb: (e: ToolActivityEvent) => void): () => void;
+    /** Fires when a reminder comes due (also delivered as an OS notification). */
+    onReminder(cb: (e: ReminderDueEvent) => void): () => void;
   };
   system: {
     /** Real device readout for the Status HUD — measured in the main process. */

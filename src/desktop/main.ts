@@ -3,7 +3,7 @@
 // exposes exactly the typed surface in bridge.ts — nothing else.
 // v0.2: Fairy's hands — the tool registry, real-device Status HUD snapshot, and
 // the chat tool-execution loop are wired here.
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, screen, shell, powerMonitor, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, screen, shell, powerMonitor, Tray } from 'electron';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -15,12 +15,14 @@ import { SettingsStore } from '../storage/settings.js';
 import { openDatabase } from '../storage/database.js';
 import { EventJournalImpl } from '../storage/journal.js';
 import { ConversationStore } from '../storage/transcripts.js';
+import { ReminderStore } from '../storage/reminders.js';
+import { ReminderService } from '../runtime/reminders.js';
 import type { DatabaseHandle } from '../storage/database.js';
 import { loadConfig, sanitizeProvider, effectivePool } from '../providers/config.js';
 import { SecretVault } from '../providers/secret-vault.js';
 import { PersistedKeyStore, type KeyCodec } from '../providers/persisted-key-store.js';
 import { ModelGateway, type PoolAttemptEvent } from '../providers/gateway.js';
-import { ChatService, type ToolActivityEvent } from './chat.js';
+import { ChatCancelledError, ChatService, type ToolActivityEvent } from './chat.js';
 import { BrokerClient, BrokerClientError } from '../native/broker-client.js';
 import { ToolRegistry, buildSystemSnapshot, type SystemDeps, type SystemSnapshot } from '../system/tools.js';
 import { lookupNetworkLocation, resetLocationCache } from '../system/location.js';
@@ -253,10 +255,13 @@ const keyStore = new PersistedKeyStore(path.join(app.getPath('userData'), 'fairy
 // in SQLite when available; chat itself works without the database.
 let journal: EventJournalImpl | null = null;
 let transcripts: ConversationStore | null = null;
+let reminderStore: ReminderStore | null = null;
 try {
   const db: DatabaseHandle = openDatabase(path.join(app.getPath('userData'), 'fairy.db'));
   journal = new EventJournalImpl(db);
   transcripts = new ConversationStore(db);
+  reminderStore = new ReminderStore(db);
+  reminderStore.prune();
 } catch (err) {
   console.error('[fairy] journal unavailable (chat still works):', err);
 }
@@ -357,6 +362,17 @@ const systemDeps: SystemDeps = {
   // tool layer stays electron-free and unit-testable without a network.
   webSearch: (query: string) => searchWeb(query, globalThis.fetch),
   webFetch: (url: string) => fetchPage(url, globalThis.fetch),
+  // Honest when the database is unavailable: setting a reminder fails loudly
+  // rather than pretending one exists.
+  reminders: {
+    add: (text, dueAt) => {
+      if (!reminderStore) throw new Error('reminder storage is unavailable');
+      const r = reminderStore.add(text, dueAt);
+      return { id: r.id, dueAt: r.dueAt };
+    },
+    pending: () => (reminderStore ? reminderStore.pending() : []),
+    cancel: id => (reminderStore ? reminderStore.cancel(id) : false),
+  },
 };
 const toolRegistry = new ToolRegistry(systemDeps);
 
@@ -403,6 +419,30 @@ const chatService = new ChatService(
   },
   transcripts,
 );
+
+// ── Reminder delivery (v1.2) ────────────────────────────────────────────────
+// Fires through the OS notification channel, so a reminder reaches Master even
+// when the panel is closed. Clicking the notification raises the window.
+const reminderService = reminderStore === null
+  ? null
+  : new ReminderService(reminderStore, {
+      notify: (r) => {
+        const scheduled = new Date(r.dueAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const notice = new Notification({
+          title: 'Fairy — reminder',
+          body: `${r.text}\nScheduled ${scheduled}.`,
+        });
+        notice.on('click', () => {
+          if (mainWindow === null) return;
+          mainWindow.show();
+          mainWindow.focus();
+        });
+        notice.show();
+      },
+      onDue: (r) => broadcast('chat:reminder', { id: r.id, text: r.text, dueAt: r.dueAt }),
+    });
+reminderService?.start();
+app.on('will-quit', () => reminderService?.stop());
 
 // ── Broker (optional native component) ──────────────────────────────────────
 let brokerOnline = false;
@@ -703,7 +743,7 @@ ipcMain.handle('settings:poolStatus', (): { ok: boolean; status?: PoolStatusWire
 });
 
 // ── Chat IPC ────────────────────────────────────────────────────────────────
-ipcMain.handle('chat:send', async (_event, raw: unknown): Promise<{ ok: boolean; error?: string; message?: { id: string; role: 'assistant'; content: string }; model?: string; conversationId?: string }> => {
+ipcMain.handle('chat:send', async (_event, raw: unknown): Promise<{ ok: boolean; error?: string; message?: { id: string; role: 'assistant'; content: string }; model?: string; conversationId?: string; cancelled?: boolean; partial?: string }> => {
   if (typeof raw !== 'string') return { ok: false, error: 'invalid message payload' };
   if (chatService.isRunning) return { ok: false, error: 'a request is already in flight' };
   try {
@@ -715,8 +755,17 @@ ipcMain.handle('chat:send', async (_event, raw: unknown): Promise<{ ok: boolean;
       ...(chatService.activeConversation !== null ? { conversationId: chatService.activeConversation } : {}),
     };
   } catch (err) {
+    // A stop is a normal outcome, not a fault: report it apart from errors so
+    // the renderer keeps the partial bubble and shows no failure banner.
+    if (err instanceof ChatCancelledError) {
+      return { ok: false, cancelled: true, partial: err.partial, error: 'stopped' };
+    }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+});
+
+ipcMain.handle('chat:cancel', (): { ok: boolean; error?: string } => {
+  return chatService.cancel() ? { ok: true } : { ok: false, error: 'nothing is running' };
 });
 
 ipcMain.handle('chat:clear', (): { ok: boolean; error?: string } => {
