@@ -43,3 +43,42 @@ export function previewApiPlugin(): {
   apply: 'serve';
   configureServer(server: unknown): void;
 };
+
+export class UpstreamBusyError extends Error {
+  constructor(status: number, detail?: string);
+  status: number;
+  detail: string;
+  retryAfterMs?: number;
+}
+
+export function retryHintFromDetail(detail: string): number;
+export function freeTierNotice(ms: number, detail?: string): string;
+export function busyReply(err: unknown): string;
+
+export interface SearchCandidate {
+  title: string;
+  url: string;
+  source: string;
+  date: string;
+  kind: 'news' | 'wiki';
+}
+
+export function searchCandidates(query: string): Promise<{
+  query: string;
+  evidence: string;
+  candidates: SearchCandidate[];
+}>;
+
+export function gatherEvidence(
+  question: string,
+  emit?: (event: { name: string; label?: string; status: string; summary?: string; durationMs?: number }) => void,
+  budgetMs?: number,
+): Promise<{ evidence: string; opened: number }>;
+
+export function streamOnce(args: {
+  url: string;
+  model: string;
+  systemPrompt: string;
+  history: { role: string; content: string }[];
+  onWait?: (ms: number, detail: string) => void;
+}): Promise<string>;

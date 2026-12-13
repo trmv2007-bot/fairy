@@ -348,7 +348,9 @@ export function installDemoBridge(): void {
           try {
             const snapshot = await contextSnapshot();
             activeAbort = new AbortController();
-            const timer = setTimeout(() => activeAbort?.abort(), 75_000);
+            // A keyless turn may wait out the free-tier window (up to ~70s) and then
+            // write, so the client must outlast the server's own budget.
+            const timer = setTimeout(() => activeAbort?.abort(), 180_000);
             const chatSignal = activeAbort.signal;
             const res = await fetch('/api/chat', {
               method: 'POST',
@@ -380,8 +382,14 @@ export function installDemoBridge(): void {
                 if (!trimmed.startsWith('data:')) continue;
                 const payload = trimmed.slice(5).trim();
                 if (payload === '[DONE]') continue;
-                let parsed: { delta?: string; error?: string };
-                try { parsed = JSON.parse(payload) as { delta?: string; error?: string }; } catch { continue; }
+                let parsed: { delta?: string; error?: string; notice?: string };
+                try { parsed = JSON.parse(payload) as { delta?: string; error?: string; notice?: string }; } catch { continue; }
+                if (typeof parsed.notice === 'string' && parsed.notice !== '') {
+                  // Waiting out the free tier is still work: say so in the feed
+                  // instead of leaving a silent gap in the turn.
+                  emitStep(messageId, 'think', parsed.notice);
+                  continue;
+                }
                 if (typeof parsed.error === 'string') throw new Error(parsed.error);
                 if (typeof parsed.delta === 'string' && parsed.delta !== '') {
                   built += parsed.delta;

@@ -107,7 +107,7 @@ const SYSTEM_PROMPT =
 const MAX_HISTORY_MESSAGES = 24;
 const MAX_USER_TEXT = 8_000;
 /** Rounds that may carry tool declarations; the final round forces a text answer. */
-const MAX_TOOL_ROUNDS = 4;
+const MAX_TOOL_ROUNDS = 6;
 // Chat reads general conversation + device readouts — 'internal' scope keeps
 // tool output off providers that only consented to 'public' data.
 const CHAT_DATA_SCOPES = ['public', 'internal'];
@@ -245,11 +245,19 @@ export class ChatService {
       let completion = await this.attempt(gateway, baseMessages, declarations, messageId, markWorking);
 
       // ── Tool loop: execute, feed results back, ask again (bounded) ──────────
-      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      // Runs until the model answers in prose, or the round budget is spent.
+      // Spending the budget is not an error: the last call is made without
+      // tools so Master always gets a written answer from what was gathered.
+      for (let round = 0; ; round++) {
         if (this.cancelRequested) throw new ChatCancelledError(this.streamed);
         const calls = completion.toolCalls ?? [];
         if (calls.length === 0) break;
         if (!this.tools) break; // registry detached — treat as plain answer
+        if (round >= MAX_TOOL_ROUNDS) {
+          this.emitStep('think', 'tool budget spent · forcing an answer');
+          completion = await this.attempt(gateway, baseMessages, [], messageId, markWorking);
+          break;
+        }
 
         baseMessages.push({
           role: 'assistant',
@@ -299,13 +307,23 @@ export class ChatService {
 
         if (this.cancelRequested) throw new ChatCancelledError(this.streamed);
         this.drainSteers(baseMessages);
-        // Last round is sent without tools — the model must now answer in text.
-        const roundTools = round + 1 < MAX_TOOL_ROUNDS - 1 ? declarations : [];
-        completion = await this.attempt(gateway, baseMessages, roundTools, messageId, markWorking);
-        if ((completion.toolCalls ?? []).length === 0) break;
+        // Keep the hands available: a multi-step job may need several hops.
+        completion = await this.attempt(gateway, baseMessages, declarations, messageId, markWorking);
       }
 
-      const content = completion.content;
+      let content = completion.content;
+      if (content.trim().length === 0) {
+        // Some routes answer with tool calls and no prose. One directive call
+        // (not persisted) turns the gathered evidence into an answer.
+        baseMessages.push({
+          role: 'user',
+          content: '[Master, system]: tool rounds are over. Answer me now in plain text using what you already have. Do not call tools.',
+        });
+        this.drainSteers(baseMessages);
+        this.emitStep('think', 'forcing a text answer');
+        completion = await this.attempt(gateway, baseMessages, [], messageId, markWorking);
+        content = completion.content;
+      }
       if (content.trim().length === 0) {
         throw new Error('provider returned tool calls only and no final answer — try rephrasing');
       }

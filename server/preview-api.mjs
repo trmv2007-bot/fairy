@@ -194,6 +194,19 @@ export class UpstreamBusyError extends Error {
 
 const BUSY_STATUSES = new Set([402, 408, 425, 429, 500, 502, 503, 504, 522, 524]);
 const STREAM_RETRY_DELAYS_MS = [1_200, 3_000, 6_000];
+/** Total time one turn may spend waiting out the free tier before giving up. */
+const STREAM_MAX_WAIT_MS = 70_000;
+
+/**
+ * The free tier writes its wait into the message ("Retry after 37s"), so honour
+ * that instead of guessing — a 45 s quota cannot be bridged by a 6 s backoff.
+ */
+export function retryHintFromDetail(detail) {
+  const match = /retry after\s+(\d+(?:\.\d+)?)\s*s/i.exec(String(detail ?? ''));
+  if (match === null) return 0;
+  const seconds = Number(match[1]);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds * 1_000, 55_000) : 0;
+}
 
 function retryAfterMs(response) {
   const raw = response.headers.get('retry-after');
@@ -215,6 +228,18 @@ async function busyDetail(response) {
   } catch {
     return '';
   }
+}
+
+/**
+ * A visible line while the free tier is being waited out, so a long pause reads
+ * as work rather than a hang.
+ */
+export function freeTierNotice(ms, detail = '') {
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  const stillRunning = String(detail).includes('still running');
+  return stillRunning
+    ? `the preview link is finishing my previous reply · ${seconds}s`
+    : `free tier allows one reply per 45s · waiting ${seconds}s`;
 }
 
 /**
@@ -260,7 +285,7 @@ async function streamAttempt({ url, model, systemPrompt, history }) {
     const detail = await busyDetail(response);
     if (BUSY_STATUSES.has(response.status)) {
       const busy = new UpstreamBusyError(response.status, detail);
-      busy.retryAfterMs = retryAfterMs(response);
+      busy.retryAfterMs = retryAfterMs(response) || retryHintFromDetail(detail);
       throw busy;
     }
     throw new Error(`upstream ${response.status}${detail === '' ? '' : `: ${detail}`}`);
@@ -292,8 +317,9 @@ async function streamAttempt({ url, model, systemPrompt, history }) {
  * back 429; a short wait is usually enough. After four attempts the caller
  * turns the failure into a sentence Master can read.
  */
-export async function streamOnce(args) {
+export async function streamOnce({ onWait, ...args }) {
   let lastError;
+  let waited = 0;
   for (let attempt = 0; attempt <= STREAM_RETRY_DELAYS_MS.length; attempt++) {
     try {
       return await streamAttempt(args);
@@ -301,10 +327,14 @@ export async function streamOnce(args) {
       if (!(err instanceof UpstreamBusyError)) throw err;
       lastError = err;
       if (attempt === STREAM_RETRY_DELAYS_MS.length) break;
-      // A 402 free-tier limit means "wait about a minute"; a 429 is usually a
-      // few seconds of concurrency. Never sit on a request longer than 8 s.
+      // The free tier states its own wait ("Retry after 37s"). Honour it, but
+      // never sit on one turn for longer than the client will wait.
       const hinted = err.retryAfterMs > 0 ? err.retryAfterMs : (err.status === 402 ? 8_000 : 0);
-      await new Promise(resolve => setTimeout(resolve, Math.max(STREAM_RETRY_DELAYS_MS[attempt], Math.min(hinted, 8_000))));
+      const wait = Math.max(STREAM_RETRY_DELAYS_MS[attempt], Math.min(hinted, 55_000));
+      if (waited + wait > STREAM_MAX_WAIT_MS) break;
+      waited += wait;
+      onWait?.(wait, err.detail ?? '');
+      await new Promise(resolve => setTimeout(resolve, wait));
     }
   }
   throw lastError;
@@ -358,31 +388,45 @@ async function handleChat(req, res) {
   };
 
   try {
-    const question = [...history].reverse().find(m => m.role === 'user')?.content ?? '';
     let systemPrompt = buildSystemPrompt(body?.context);
+    const question = [...history].reverse().find(m => m.role === 'user')?.content ?? '';
 
-    // Free keyless upstreams allow about one reply per 45 s, so a multi-step tool
-    // loop cannot finish. Instead, gather live evidence in ONE hop and hand it to
-    // a single model call — real browsing, one upstream request.
-    if (!key && needsLiveSearch(question)) {
-      const started = Date.now();
-      send({ tool: { name: 'web_search', label: 'web search', status: 'start', summary: question.slice(0, 120) } });
-      const evidence = await webSearch(question.slice(0, 200)).catch(err => `SEARCH FAILED: ${err instanceof Error ? err.message : String(err)}`);
-      send({ tool: { name: 'web_search', label: 'web search', status: evidence.startsWith('SEARCH FAILED') ? 'error' : 'ok', durationMs: Date.now() - started, summary: question.slice(0, 120) } });
-      systemPrompt += `\n\nLIVE INTERNET — retrieved ${new Date().toISOString()} for this question:\n${evidence}\n` +
-        'Use these results for anything time-sensitive, cite publisher and date, and do not contradict them from memory.';
+    let text;
+    if (key) {
+      // A keyed route can afford a model-driven loop: search, open, follow,
+      // answer — as many hops as the budget allows.
+      systemPrompt +=
+        '\n\nHANDS: you have web_search, web_fetch and web_open. For anything current, or any job with more ' +
+        'than one step, call them in sequence — search, open the best result, follow a link if needed — and ' +
+        'only then answer. Do not claim to have looked something up without a tool result.';
+      ({ text } = await runToolLoop({
+        url,
+        model,
+        key,
+        systemPrompt,
+        history,
+        onToolEvent: (event) => send({ tool: event }),
+      }));
+    } else {
+      // Keyless: one reply per 45 s means the server must do the walking. Search,
+      // open the best sources, then let the model write from that evidence.
+      if (needsLiveSearch(question)) {
+        const gathered = await gatherEvidence(question, (event) => send({ tool: event }));
+        if (gathered.evidence.trim() !== '') {
+          systemPrompt +=
+            `\n\nLIVE INTERNET — gathered this turn (${new Date().toISOString()}), ${gathered.opened} page(s) opened:\n` +
+            `${gathered.evidence}\n\n` +
+            'Answer from this evidence. Cite the publisher and date. Say plainly what the sources do not cover.';
+        }
+      }
+      text = await streamOnce({
+        url,
+        model,
+        systemPrompt,
+        history,
+        onWait: (ms, detail) => send({ notice: freeTierNotice(ms, detail) }),
+      });
     }
-
-    const { text } = key
-      ? await runToolLoop({
-          url,
-          model,
-          key,
-          systemPrompt,
-          history,
-          onToolEvent: (event) => send({ tool: event }),
-        })
-      : { text: await streamOnce({ url, model, systemPrompt, history }) };
 
     await emitAnswer(text);
   } catch (err) {
@@ -439,6 +483,21 @@ const WEB_TOOL_DECLARATIONS = [
       description:
         'Fetch one public http(s) page and return its readable text (scripts and markup stripped, capped). ' +
         'Use after web_search to read a specific source, or on a URL Master named.',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string', description: 'absolute http(s) URL', minLength: 8, maxLength: 2000 } },
+        required: ['url'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_open',
+      description:
+        'Open a page as a reader and return its text plus the links on it. Use this to move around the web: ' +
+        'open a page, pick a link that looks relevant, then web_fetch it. Chains of open → read → open are expected.',
       parameters: {
         type: 'object',
         properties: { url: { type: 'string', description: 'absolute http(s) URL', minLength: 8, maxLength: 2000 } },
@@ -556,11 +615,17 @@ function unaugmentGoogleLink(link) {
   return typeof link === 'string' ? link.slice(0, 500) : '';
 }
 
-async function webSearch(query) {
+/**
+ * The two index calls behind search, kept structured as well as rendered, so a
+ * caller can decide WHICH result to open next (multi-step browsing) instead of
+ * only reading a blob of text.
+ */
+export async function searchCandidates(query) {
   const q = query.trim().slice(0, 200);
   if (q === '') throw new Error('empty query');
   const stamp = new Date().toISOString();
   const out = [`web_search("${q}") at ${stamp}`];
+  const candidates = [];
 
   const newsUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-US&gl=US&ceid=US:en`;
   const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&format=json&srlimit=5`;
@@ -573,14 +638,16 @@ async function webSearch(query) {
   if (newsRes.status === 'fulfilled' && newsRes.value.ok) {
     const xml = await readTextBody(newsRes.value, FETCH_MAX_BYTES);
     const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 8);
-    const rows = items.map((m) => {
+    const rows = [];
+    for (const m of items) {
       const block = m[1] ?? '';
-      const title = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? '';
-      const link = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? '';
-      const date = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? '';
-      const source = block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] ?? '';
-      return `- ${htmlToText(title).slice(0, 160)} | ${htmlToText(source).slice(0, 40)} | ${date.slice(0, 31)} | ${unaugmentGoogleLink(link)}`;
-    });
+      const title = htmlToText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? '').slice(0, 160);
+      const link = unaugmentGoogleLink(block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? '');
+      const date = (block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? '').slice(0, 31);
+      const source = htmlToText(block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] ?? '').slice(0, 40);
+      rows.push(`- ${title} | ${source} | ${date} | ${link}`);
+      if (link !== '') candidates.push({ title, url: link, source, date, kind: 'news' });
+    }
     out.push(rows.length > 0 ? `NEWS (Google News, live):\n${rows.join('\n')}` : 'NEWS: no items returned.');
   } else {
     out.push('NEWS: feed unavailable.');
@@ -589,14 +656,25 @@ async function webSearch(query) {
   if (wikiRes.status === 'fulfilled' && wikiRes.value.ok) {
     const data = await wikiRes.value.json().catch(() => null);
     const hits = Array.isArray(data?.query?.search) ? data.query.search.slice(0, 5) : [];
-    const rows = hits.map((h) => `- ${String(h.title).slice(0, 120)} — ${htmlToText(String(h.snippet ?? '')).slice(0, 220)} | https://en.wikipedia.org/wiki/${encodeURIComponent(String(h.title).replace(/ /g, '_'))}`);
+    const rows = [];
+    for (const h of hits) {
+      const title = String(h.title).slice(0, 120);
+      const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`;
+      rows.push(`- ${title} — ${htmlToText(String(h.snippet ?? '')).slice(0, 220)} | ${url}`);
+      candidates.push({ title, url, source: 'Wikipedia', date: '', kind: 'wiki' });
+    }
     out.push(rows.length > 0 ? `ENCYCLOPEDIC (Wikipedia):\n${rows.join('\n')}` : 'ENCYCLOPEDIC: no matches.');
   } else {
     out.push('ENCYCLOPEDIC: unavailable.');
   }
 
   out.push('Cite the publisher and date above. If these do not answer the question, say so instead of filling gaps.');
-  return out.join('\n\n');
+  return { query: q, evidence: out.join('\n\n'), candidates };
+}
+
+async function webSearch(query) {
+  const { evidence } = await searchCandidates(query);
+  return evidence;
 }
 
 async function webFetch(rawUrl) {
@@ -632,53 +710,215 @@ export async function executeWebTool(name, rawArgs) {
     if (url === '') throw new Error('url is required');
     return webFetch(url);
   }
+  if (name === 'web_open') {
+    const url = typeof args?.url === 'string' ? args.url : '';
+    if (url === '') throw new Error('url is required');
+    const page = await browsePage(url);
+    const links = page.links.slice(0, 12).map(l => `  - ${l.text} — ${l.href}`).join('\n');
+    return [
+      `PAGE: ${page.title}`,
+      `URL: ${page.url}`,
+      `READ AT: ${page.at}`,
+      '',
+      page.text,
+      '',
+      links === '' ? 'LINKS: none on this page.' : `LINKS (open one with web_fetch):\n${links}`,
+    ].join('\n').slice(0, 14_000);
+  }
   throw new Error(`unknown tool '${name}'`);
 }
 
-const TOOL_ROUNDS = 4;
-const TOOL_LABELS = { web_search: 'web search', web_fetch: 'page fetch' };
+const TOOL_ROUNDS = 6;
+/** Wall-clock ceiling for one multi-step turn, so a slow route cannot stall it. */
+const TOOL_BUDGET_MS = 120_000;
+const TOOL_LABELS = { web_search: 'web search', web_fetch: 'page fetch', web_open: 'browser' };
 
 /**
  * Ask the model with tools attached. Tool results are fed back until the model
  * answers, then the final text is returned whole (the caller chunks it out).
  */
+/**
+ * Keyless multi-step gather: search, then open the best results and read them.
+ *
+ * Without a provider key the upstream allows one reply per 45 s, so a
+ * model-driven loop would take minutes per answer. Instead the server takes
+ * the hops itself — search, then read the top news article and the top
+ * encyclopedic page — and hands the combined evidence to a single model call.
+ * It is still real browsing: every string came off the wire this turn, and each
+ * hop is announced to the UI as a tool event so the work is visible.
+ */
+export async function gatherEvidence(question, emit, budgetMs = 25_000) {
+  const deadline = Date.now() + budgetMs;
+  const parts = [];
+  const opened = [];
+  const announce = (name, status, summary, extra = {}) => {
+    emit?.({ name, label: TOOL_LABELS[name] ?? name, status, summary: String(summary ?? '').slice(0, 120), ...extra });
+  };
+
+  const explicit = /(https?:\/\/[^\s<>"']+)/.exec(question)?.[1];
+  if (explicit !== undefined) {
+    const started = Date.now();
+    announce('web_open', 'start', explicit);
+    try {
+      const page = await browsePage(explicit);
+      opened.push(page);
+      parts.push(`OPENED FROM MASTER: ${page.title} — ${page.url}\n${page.text.slice(0, 4_000)}`);
+      announce('web_open', 'ok', explicit, { durationMs: Date.now() - started });
+
+      // Follow one same-site link: Master pointed at a page, so read the part of
+      // it that continues the story rather than searching for something else.
+      const host = new URL(page.url).hostname;
+      const next = page.links.find((link) => {
+        try { return new URL(link.href).hostname === host; } catch { return false; }
+      });
+      if (next !== undefined && Date.now() < deadline) {
+        const hop = Date.now();
+        announce('web_open', 'start', next.href);
+        try {
+          const followed = await browsePage(next.href);
+          opened.push(followed);
+          parts.push(`FOLLOWED: ${followed.title} — ${followed.url}\n${followed.text.slice(0, 3_000)}`);
+          announce('web_open', 'ok', next.href, { durationMs: Date.now() - hop });
+        } catch (err) {
+          announce('web_open', 'error', next.href, { durationMs: Date.now() - hop });
+          parts.push(`FOLLOW FAILED: ${next.href} — ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } catch (err) {
+      announce('web_open', 'error', explicit, { durationMs: Date.now() - started });
+      parts.push(`OPEN FAILED: ${explicit} — ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // A pasted URL is the assignment: do not also search and dilute it.
+  if (explicit === undefined && Date.now() < deadline) {
+    const started = Date.now();
+    announce('web_search', 'start', question);
+    try {
+      const { evidence, candidates } = await searchCandidates(question.slice(0, 200));
+      parts.push(evidence);
+      announce('web_search', 'ok', question, { durationMs: Date.now() - started });
+
+      // Read the best news item and the best encyclopedic page: two independent
+      // sources, both current, so the answer can be checked against itself.
+      const news = candidates.filter(c => c.kind === 'news').slice(0, 1);
+      const wiki = candidates.filter(c => c.kind === 'wiki').slice(0, 1);
+      for (const target of [...news, ...wiki]) {
+        if (Date.now() >= deadline) break;
+        const hop = Date.now();
+        announce('web_open', 'start', target.url);
+        try {
+          const page = await browsePage(target.url);
+          opened.push(page);
+          parts.push(
+            `READ (${target.source}${target.date === '' ? '' : ` · ${target.date}`}): ${page.title} — ${page.url}\n` +
+            page.text.slice(0, 4_000),
+          );
+          announce('web_open', 'ok', target.url, { durationMs: Date.now() - hop });
+        } catch (err) {
+          announce('web_open', 'error', target.url, { durationMs: Date.now() - hop });
+          parts.push(`READ FAILED: ${target.url} — ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } catch (err) {
+      announce('web_search', 'error', question, { durationMs: Date.now() - started });
+      parts.push(`SEARCH FAILED: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return { evidence: parts.join('\n\n'), opened: opened.length };
+}
+
+/**
+ * One JSON completion with the same busy-status retry as the streamed path.
+ * The keyless upstream serves one request per IP, and a tool loop issues
+ * several in a row — without this, multi-step work dies on the second hop.
+ */
+async function postChatJson({ url, model, key, body, onWait }) {
+  let lastError;
+  for (let attempt = 0; attempt <= STREAM_RETRY_DELAYS_MS.length; attempt++) {
+    const headers = { 'content-type': 'application/json', accept: 'application/json' };
+    if (key) headers.authorization = `Bearer ${key}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    }).catch(err => err);
+    if (response instanceof Error) {
+      lastError = new Error(`upstream unreachable: ${response.message}`);
+      if (attempt === STREAM_RETRY_DELAYS_MS.length) break;
+      await new Promise(resolve => setTimeout(resolve, STREAM_RETRY_DELAYS_MS[attempt]));
+      continue;
+    }
+    if (!response.ok) {
+      const detail = await busyDetail(response);
+      if (BUSY_STATUSES.has(response.status)) {
+        const busy = new UpstreamBusyError(response.status, detail);
+        busy.retryAfterMs = retryAfterMs(response) || retryHintFromDetail(detail);
+        lastError = busy;
+        if (attempt === STREAM_RETRY_DELAYS_MS.length) break;
+        const hinted = busy.retryAfterMs > 0 ? busy.retryAfterMs : (response.status === 402 ? 8_000 : 0);
+        const wait = Math.max(STREAM_RETRY_DELAYS_MS[attempt], Math.min(hinted, 55_000));
+        onWait?.(wait, detail);
+        await new Promise(resolve => setTimeout(resolve, wait));
+        continue;
+      }
+      throw new Error(`upstream ${response.status}${detail === '' ? '' : `: ${detail}`}`);
+    }
+    return response.json().catch(() => null);
+  }
+  throw lastError;
+}
+
+/**
+ * Tool loop for the preview — available with or without a key.
+ *
+ * Runs until the model answers in prose or the round/time budget is spent. The
+ * last call is sent without tools, so Master always gets text rather than
+ * "rounds exhausted". Every tool event streams to the UI as it happens, which
+ * is what makes the multi-step work visible instead of a long silence.
+ */
 async function runToolLoop({ url, model, key, systemPrompt, history, onToolEvent }) {
   const messages = [{ role: 'system', content: systemPrompt }, ...history];
   const events = [];
+  const startedAt = Date.now();
+  let batches = 0;
+  let lastEmpty = false;
 
-  for (let round = 0; round < TOOL_ROUNDS; round += 1) {
-    const headers = { 'content-type': 'application/json', accept: 'application/json' };
-    if (key) headers.authorization = `Bearer ${key}`;
-
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model,
-        stream: false,
-        temperature: 0.6,
-        max_tokens: 800,
-        tools: WEB_TOOL_DECLARATIONS,
-        tool_choice: 'auto',
-        messages,
-      }),
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    }).catch(err => err);
-
-    if (res instanceof Error) throw new Error(`upstream unreachable: ${res.message}`);
-    if (!res.ok) throw new Error(`upstream ${res.status}`);
-
-    const payload = await res.json().catch(() => null);
+  for (let round = 0; round <= TOOL_ROUNDS; round += 1) {
+    const outOfRounds = round >= TOOL_ROUNDS || Date.now() - startedAt > TOOL_BUDGET_MS;
+    const body = {
+      model,
+      stream: false,
+      temperature: 0.6,
+      max_tokens: 900,
+      messages,
+      ...(outOfRounds ? {} : { tools: WEB_TOOL_DECLARATIONS, tool_choice: 'auto' }),
+    };
+    const payload = await postChatJson({ url, model, key, body });
     const choice = payload?.choices?.[0];
     if (!choice) throw new Error('upstream returned no choice');
 
     const calls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
     if (calls.length === 0) {
       const text = typeof choice.message?.content === 'string' ? choice.message.content : '';
-      if (text.trim() === '') throw new Error('upstream returned an empty answer');
+      if (text.trim() === '') {
+        lastEmpty = true;
+        break;
+      }
       return { text, events };
     }
 
+    if (outOfRounds) {
+      // The model still wants tools with no budget left. Keep its prose if any.
+      const text = typeof choice.message?.content === 'string' ? choice.message.content : '';
+      if (text.trim() !== '') return { text, events };
+      lastEmpty = true;
+      break;
+    }
+
+    batches += 1;
     messages.push(choice.message);
     for (const call of calls.slice(0, 3)) {
       const name = call?.function?.name ?? 'unknown';
@@ -705,7 +945,15 @@ async function runToolLoop({ url, model, key, systemPrompt, history, onToolEvent
     }
   }
 
-  throw new Error('tool rounds exhausted without an answer');
+  if (lastEmpty && batches > 0) {
+    // Tools ran, but the route would not write prose. Say what was done rather
+    // than losing the turn: honest, and Master can ask for the detail.
+    return {
+      text: `I ran ${batches} tool ${batches === 1 ? 'pass' : 'passes'} but the route returned no text to go with them. Ask me again and I will summarise what came back, or link a provider key in Providers for a route that writes.`,
+      events,
+    };
+  }
+  throw new Error('the route returned an empty answer');
 }
 
 async function handleReverseGeo(req, res, query) {
@@ -763,7 +1011,8 @@ export function previewApiPlugin() {
               chat: true,
               reverseGeo: true,
               web: true,
-              tools: ['web_search', 'web_fetch', 'research', 'reminder', 'task'],
+              tools: ['web_search', 'web_fetch', 'web_open', 'research', 'reminder', 'task'],
+              multiStep: true,
               browse: true,
               tasks: true,
             });

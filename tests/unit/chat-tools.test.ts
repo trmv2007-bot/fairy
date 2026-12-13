@@ -110,7 +110,43 @@ describe('ChatService tool loop', () => {
     expect(executions[1]?.ctx.allowCommandExecution).toBe(true);
   });
 
-  it('bounds a tool-happy model: at most 4 execution rounds, then a hard error', async () => {
+  it('chains several tool hops before answering (multi-step)', async () => {
+    const { gw, calls } = scriptGateway([
+      { content: '', model: 'm', toolCalls: [{ id: 's1', name: 'web_search', arguments: '{"query":"fusion"}' }] },
+      { content: '', model: 'm', toolCalls: [{ id: 'f1', name: 'web_fetch', arguments: '{"url":"https://ex.com/a"}' }] },
+      { content: 'Fusion milestone happened on 1 December.', model: 'm' },
+    ]);
+    const executed: string[] = [];
+    const reg = {
+      specs: () => [
+        { name: 'web_search', label: 'web search', risk: 'read' as const },
+        { name: 'web_fetch', label: 'page read', risk: 'read' as const },
+      ],
+      declarations: () => [
+        { name: 'web_search', description: 'search', parameters: { type: 'object' } },
+        { name: 'web_fetch', description: 'read', parameters: { type: 'object' } },
+      ],
+      execute: async (name: string) => {
+        executed.push(name);
+        return { ok: true, json: `{"tool":"${name}"}`, summary: name, durationMs: 1 };
+      },
+    } as unknown as ToolRegistry;
+    const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
+      registry: reg,
+      allowCommandExecution: () => false,
+    });
+
+    const result = await svc.send('look into fusion properly');
+    expect(executed).toEqual(['web_search', 'web_fetch']);
+    expect(calls).toHaveLength(3);
+    expect(result.content).toContain('Fusion milestone');
+    // Every hop stays in the same turn, with both tool results visible to the model.
+    const final = calls[2]?.messages ?? [];
+    expect(final.some(m => m.role === 'tool' && m.content.includes('web_search'))).toBe(true);
+    expect(final.some(m => m.role === 'tool' && m.content.includes('web_fetch'))).toBe(true);
+  });
+
+  it('bounds a tool-happy model: at most 6 execution rounds, then forces a text answer', async () => {
     const runaway: CloudCompletion = {
       content: '',
       model: 'm',
@@ -123,11 +159,12 @@ describe('ChatService tool loop', () => {
       allowCommandExecution: () => true,
     });
     await expect(svc.send('loop forever')).rejects.toThrow(/tool calls only/);
-    expect(executions.length).toBe(4); // MAX_TOOL_ROUNDS
-    // the final rounds are sent WITHOUT tools to force a text answer
-    expect(calls[2]?.tools).toBeDefined();
-    expect(calls[3]?.tools).toBeUndefined();
-    expect(calls[4]?.tools).toBeUndefined();
+    expect(executions.length).toBe(6); // MAX_TOOL_ROUNDS
+    // The budget stops the hands, not the turn: the last two calls carry no
+    // tools, so a real provider would be forced to answer in prose.
+    expect(calls[6]?.tools).toBeDefined();
+    expect(calls[7]?.tools).toBeUndefined();
+    expect(calls[8]?.tools).toBeUndefined();
   });
 
   it('works unchanged without a registry (plain chat)', async () => {
