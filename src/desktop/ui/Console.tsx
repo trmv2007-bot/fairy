@@ -4,6 +4,8 @@
 // unchanged so the Electron e2e suite still drives the same flows.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chat } from './Chat.js';
+import { Tasks } from './Tasks.js';
+import { Browser } from './Browser.js';
 import { DeviceReadout, PoolReadout } from './Readouts.js';
 import { SettingsPanel } from '../settings-ui.js';
 import { THEMES, ACCENTS, type ThemeId, type AccentId } from './appearance.js';
@@ -44,8 +46,10 @@ export interface ConsoleProps {
 
 const TABS: { id: ConsoleSection; label: string; code: string; hint: string }[] = [
   { id: 'chat', label: 'Chat', code: '01', hint: 'transmission' },
-  { id: 'status', label: 'Status', code: '02', hint: 'telemetry' },
-  { id: 'providers', label: 'Providers', code: '03', hint: 'routes' },
+  { id: 'tasks', label: 'Tasks', code: '02', hint: 'queue' },
+  { id: 'browser', label: 'Browser', code: '03', hint: 'reader' },
+  { id: 'status', label: 'Status', code: '04', hint: 'telemetry' },
+  { id: 'providers', label: 'Providers', code: '05', hint: 'routes' },
 ];
 
 const rowStyle: React.CSSProperties = { marginBottom: 6 };
@@ -70,6 +74,7 @@ export function Console(props: ConsoleProps): React.ReactElement {
     onTheme, onAccent,
   } = props;
   const [cmd, setCmd] = useState('');
+  const [browserUrl, setBrowserUrl] = useState('');
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
   const [note, setNote] = useState<{ title: string; lines: string[] } | null>(null);
@@ -99,6 +104,16 @@ export function Console(props: ConsoleProps): React.ReactElement {
 
   const runLocal = async (action: LocalAction, args = ''): Promise<void> => {
     switch (action) {
+      case 'tasks': {
+        onSection('tasks');
+        return;
+      }
+      case 'browse': {
+        const target = args.trim();
+        onSection('browser');
+        if (target !== '') setBrowserUrl(/^https?:\/\//i.test(target) ? target : `https://${target}`);
+        return;
+      }
       case 'status':
       case 'providers': {
         const section = sectionFor(action);
@@ -240,7 +255,24 @@ export function Console(props: ConsoleProps): React.ReactElement {
 
   const submit = async (): Promise<void> => {
     const text = cmd.trim();
-    if (text === '' || chat.streaming || !hasProvider) return;
+    if (text === '') return;
+
+    // Mid-turn input is a steer, not a new request: it reaches the model at the
+    // next boundary. That is the difference between waiting and correcting.
+    if (chat.streaming) {
+      if (text.startsWith('/')) {
+        setNote({ title: 'busy', lines: ['A turn is running. Send plain text to steer it, or press Esc to stop first.'] });
+        return;
+      }
+      const accepted = await chat.steer(text);
+      setCmd('');
+      setNote(accepted
+        ? { title: 'steering queued', lines: ['Delivered at the next model boundary. Esc stops the turn entirely.'] }
+        : { title: 'not accepted', lines: ['The steering queue is full (5). Let the turn finish or stop it.'] });
+      return;
+    }
+
+    if (!hasProvider) return;
 
     if (text.startsWith('/')) {
       const parsed = parseCommand(text);
@@ -410,7 +442,7 @@ export function Console(props: ConsoleProps): React.ReactElement {
                         placeholder="Speak to Fairy… or type / for commands (Enter sends, Shift+Enter new line)"
                         onChange={e => { setCmd(e.target.value); setPaletteDismissed(false); }}
                         onKeyDown={onKeyDown}
-                        disabled={chat.streaming}
+                        disabled={false}
                       />
                       {chat.streaming ? (
                         <button
@@ -423,8 +455,14 @@ export function Console(props: ConsoleProps): React.ReactElement {
                           ■
                         </button>
                       ) : null}
-                      <button type="submit" className="f-send" aria-label="Send" title="Send (Enter)" disabled={chat.streaming || cmd.trim().length === 0}>
-                        {chat.streaming ? '…' : '▸'}
+                      <button
+                        type="submit"
+                        className={`f-send${chat.streaming ? ' f-send-steer' : ''}`}
+                        aria-label={chat.streaming ? 'Steer' : 'Send'}
+                        title={chat.streaming ? 'Steer the running turn (Enter)' : 'Send (Enter)'}
+                        disabled={cmd.trim().length === 0}
+                      >
+                        {chat.streaming ? '↪' : '▸'}
                       </button>
                     </form>
 
@@ -456,6 +494,18 @@ export function Console(props: ConsoleProps): React.ReactElement {
                 <EmptyState onOpenProviders={onOpenProviders} />
               )}
             </>
+          )}
+
+          {section === 'tasks' && (
+            <div className="f-page-scroll">
+              <Tasks />
+            </div>
+          )}
+
+          {section === 'browser' && (
+            <div className="f-page-scroll">
+              <Browser seedUrl={browserUrl} onSeedConsumed={() => setBrowserUrl('')} />
+            </div>
           )}
 
           {section === 'status' && (

@@ -36,6 +36,19 @@ export interface ChatTurn {
   toolCallId?: string;
 }
 
+/** What the turn is doing right now — surfaced as the live process feed. */
+export type TurnPhase = 'route' | 'think' | 'tool' | 'steer' | 'answer' | 'done' | 'stopped';
+
+export interface TurnStep {
+  messageId: string;
+  phase: TurnPhase;
+  /** Human-readable, already redacted: tool name, steer text, short reason. */
+  detail?: string;
+  /** Milliseconds since the turn started. */
+  elapsedMs: number;
+  at: number;
+}
+
 export interface ToolActivityEvent {
   messageId: string;
   name: string;
@@ -52,6 +65,8 @@ export interface ChatHooks {
   onState(state: RuntimeState): void;
   /** Live tool execution activity (drives the activity chips). */
   onToolActivity?(e: ToolActivityEvent): void;
+  /** Phase transitions inside one turn (drives the process feed). */
+  onStep?(e: TurnStep): void;
 }
 
 export interface ChatTools {
@@ -59,6 +74,9 @@ export interface ChatTools {
   /** Read fresh from settings each round — Master may flip it mid-conversation. */
   allowCommandExecution(): boolean;
 }
+
+const MAX_STEER_TEXT = 1_000;
+const MAX_PENDING_STEERS = 5;
 
 // Persona contract lives in docs/persona.md (canon research, ZZZ Fairy).
 const SYSTEM_PROMPT =
@@ -102,6 +120,10 @@ export class ChatService {
   private abortController: AbortController | null = null;
   /** Text that has already reached the renderer for the current turn. */
   private streamed = '';
+  /** Master's mid-turn instructions, delivered at the next model boundary. */
+  private pendingSteers: string[] = [];
+  private turnStartedAt = 0;
+  private currentMessageId: string | null = null;
   /** Active transcript (v0.6); null until the first turn of a fresh conversation. */
   private activeConversationId: string | null = null;
 
@@ -129,9 +151,34 @@ export class ChatService {
   cancel(): boolean {
     if (!this.running) return false;
     this.cancelRequested = true;
+    this.pendingSteers = [];
+    this.emitStep('stopped');
     this.setState('paused');
     this.abortController?.abort();
     return true;
+  }
+
+  /**
+   * Steer the turn in flight without restarting it. The text is held and
+   * injected at the next boundary (before the next model call or tool batch),
+   * so Master can correct course mid-task instead of waiting or cancelling.
+   * Returns false when no turn is running — the caller should send normally.
+   */
+  steer(text: string): boolean {
+    const clean = text.trim().slice(0, MAX_STEER_TEXT);
+    if (clean === '') return false;
+    if (!this.running) return false;
+    if (this.pendingSteers.length >= MAX_PENDING_STEERS) return false;
+    this.pendingSteers.push(clean);
+    this.journal?.append({ type: 'chat.steer', payload: { length: clean.length }, acknowledged: true });
+    this.emitStep('steer', clean.slice(0, 80));
+    this.setState('working');
+    return true;
+  }
+
+  /** Steering accepted but not yet delivered (shown as queued in the UI). */
+  get queuedSteers(): string[] {
+    return [...this.pendingSteers];
   }
 
   historySnapshot(): ChatTurn[] {
@@ -166,7 +213,10 @@ export class ChatService {
     this.running = true;
     this.cancelRequested = false;
     this.streamed = '';
+    this.turnStartedAt = Date.now();
+    this.currentMessageId = messageId;
     this.abortController = new AbortController();
+    this.emitStep('route', 'selecting an eligible route');
     this.ensureConversation();
     this.persist({ role: 'user', content: text });
     this.setState('thinking');
@@ -190,6 +240,8 @@ export class ChatService {
       ];
       const declarations = this.tools ? this.tools.registry.declarations() : [];
 
+      this.drainSteers(baseMessages);
+      this.emitStep('think', 'awaiting the model');
       let completion = await this.attempt(gateway, baseMessages, declarations, messageId, markWorking);
 
       // ── Tool loop: execute, feed results back, ask again (bounded) ──────────
@@ -221,6 +273,7 @@ export class ChatService {
             status: 'start',
           });
           markWorking();
+          this.emitStep('tool', call.name);
           const exec = await this.tools.registry.execute(
             call.name,
             call.arguments,
@@ -245,6 +298,7 @@ export class ChatService {
         }
 
         if (this.cancelRequested) throw new ChatCancelledError(this.streamed);
+        this.drainSteers(baseMessages);
         // Last round is sent without tools — the model must now answer in text.
         const roundTools = round + 1 < MAX_TOOL_ROUNDS - 1 ? declarations : [];
         completion = await this.attempt(gateway, baseMessages, roundTools, messageId, markWorking);
@@ -262,6 +316,8 @@ export class ChatService {
         payload: { messageId, length: content.length, model: completion.model },
         acknowledged: false,
       });
+      this.emitStep('answer', 'delivering the reply');
+      this.emitStep('done');
       this.setState('idle');
       return { messageId, content, model: completion.model };
     } catch (err) {
@@ -286,6 +342,8 @@ export class ChatService {
     } finally {
       this.running = false;
       this.abortController = null;
+      this.currentMessageId = null;
+      this.turnStartedAt = 0;
     }
   }
 
@@ -302,6 +360,27 @@ export class ChatService {
       this.streamed += delta;
       this.hooks.onChunk(messageId, delta);
     }, declarations.length > 0 ? declarations : undefined, this.abortController?.signal);
+  }
+
+  /** Inject queued steering as user turns so the model sees the correction. */
+  private drainSteers(baseMessages: CloudChatMessage[]): void {
+    if (this.pendingSteers.length === 0) return;
+    const batch = this.pendingSteers.splice(0);
+    for (const steer of batch) {
+      baseMessages.push({ role: 'user', content: `[Master, mid-task steer]: ${steer}` });
+      this.history.push({ role: 'user', content: steer });
+      this.persist({ role: 'user', content: steer });
+    }
+  }
+
+  private emitStep(phase: TurnPhase, detail?: string): void {
+    this.hooks.onStep?.({
+      messageId: this.currentMessageId ?? '',
+      phase,
+      ...(detail !== undefined ? { detail } : {}),
+      elapsedMs: this.turnStartedAt === 0 ? 0 : Date.now() - this.turnStartedAt,
+      at: Date.now(),
+    });
   }
 
   private emitTool(e: ToolActivityEvent): void {

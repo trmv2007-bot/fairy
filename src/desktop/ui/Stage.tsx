@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { STATE_LABELS } from './Orb.js';
 import { HoloCore } from './HoloCore.js';
+import { AgentAvatar } from './AgentAvatar.js';
 import type { ChatController } from './use-chat.js';
 import type { PersistedConfigWire, SystemSnapshot } from '../bridge.js';
 import type { ConsoleSection, OrbState } from './types.js';
@@ -223,6 +224,11 @@ export function Stage(props: StageProps): React.ReactElement {
           </div>
         </section>
         <SidePanel {...props} snap={snap} />
+        <AgentAvatar
+          steps={props.chat.steps}
+          running={props.chat.streaming}
+          onOpen={() => onOpen('chat')}
+        />
       </main>
       <footer className="f-ticker" aria-label="Terminal ticker">
         <span className="f-ticker-tag">Inter-Knot wire</span>

@@ -16,17 +16,20 @@ import { openDatabase } from '../storage/database.js';
 import { EventJournalImpl } from '../storage/journal.js';
 import { ConversationStore } from '../storage/transcripts.js';
 import { ReminderStore } from '../storage/reminders.js';
+import { TaskStore } from '../storage/tasks.js';
+import { TaskRunner } from '../runtime/tasks.js';
+import { deepResearch, formatResearch } from '../system/research.js';
 import { ReminderService } from '../runtime/reminders.js';
 import type { DatabaseHandle } from '../storage/database.js';
 import { loadConfig, sanitizeProvider, effectivePool } from '../providers/config.js';
 import { SecretVault } from '../providers/secret-vault.js';
 import { PersistedKeyStore, type KeyCodec } from '../providers/persisted-key-store.js';
 import { ModelGateway, type PoolAttemptEvent } from '../providers/gateway.js';
-import { ChatCancelledError, ChatService, type ToolActivityEvent } from './chat.js';
+import { ChatCancelledError, ChatService, type ToolActivityEvent, type TurnStep } from './chat.js';
 import { BrokerClient, BrokerClientError } from '../native/broker-client.js';
 import { ToolRegistry, buildSystemSnapshot, type SystemDeps, type SystemSnapshot } from '../system/tools.js';
 import { lookupNetworkLocation, resetLocationCache } from '../system/location.js';
-import { searchWeb, fetchPage } from '../system/web.js';
+import { searchWeb, fetchPage, browsePage } from '../system/web.js';
 import { runDoctor, formatReport } from './doctor.js';
 import type { BrokerStateEvent, ChatChunkEvent, PersistedConfigWire, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
 
@@ -256,12 +259,17 @@ const keyStore = new PersistedKeyStore(path.join(app.getPath('userData'), 'fairy
 let journal: EventJournalImpl | null = null;
 let transcripts: ConversationStore | null = null;
 let reminderStore: ReminderStore | null = null;
+let taskStore: TaskStore | null = null;
+let taskRunner: TaskRunner | null = null;
 try {
   const db: DatabaseHandle = openDatabase(path.join(app.getPath('userData'), 'fairy.db'));
   journal = new EventJournalImpl(db);
   transcripts = new ConversationStore(db);
   reminderStore = new ReminderStore(db);
   reminderStore.prune();
+  taskStore = new TaskStore(db);
+  // A crash mid-task must not leave it 'running' forever.
+  taskStore.recover();
 } catch (err) {
   console.error('[fairy] journal unavailable (chat still works):', err);
 }
@@ -362,6 +370,16 @@ const systemDeps: SystemDeps = {
   // tool layer stays electron-free and unit-testable without a network.
   webSearch: (query: string) => searchWeb(query, globalThis.fetch),
   webFetch: (url: string) => fetchPage(url, globalThis.fetch),
+  research: async (question: string) => formatResearch(await deepResearch(question, globalThis.fetch)),
+  tasks: {
+    add: (title, detail) => {
+      if (!taskStore) throw new Error('task storage is unavailable');
+      const t = taskStore.add(title, detail);
+      return { id: t.id };
+    },
+    list: () => (taskStore ? taskStore.list().map(t => ({ id: t.id, title: t.title, status: t.status })) : []),
+    requeue: id => (taskStore ? taskStore.requeue(id) : false),
+  },
   // Honest when the database is unavailable: setting a reminder fails loudly
   // rather than pretending one exists.
   reminders: {
@@ -410,8 +428,13 @@ const chatService = new ChatService(
   journal,
   {
     onChunk: (messageId, delta) => broadcastChunkChunked(messageId, delta),
-    onState: (state) => broadcast('runtime:state', { state } satisfies RuntimeStateEvent),
+    onState: (state) => {
+      broadcast('runtime:state', { state } satisfies RuntimeStateEvent);
+      // A finished turn is the only safe moment to start the next queued task.
+      if (state === 'idle') taskRunner?.pump();
+    },
     onToolActivity: (e) => broadcast('chat:tool', e satisfies ToolActivityEvent),
+    onStep: (e) => broadcast('chat:step', e satisfies TurnStep),
   },
   {
     registry: toolRegistry,
@@ -419,6 +442,19 @@ const chatService = new ChatService(
   },
   transcripts,
 );
+
+// ── Task queue (v1.3) ───────────────────────────────────────────────────────
+// Sequential by construction: the runner refuses to start while a turn is in
+// flight, and a failed task halts the queue instead of burning the key.
+if (taskStore !== null) {
+  const store = taskStore;
+  taskRunner = new TaskRunner({
+    store,
+    isBusy: () => chatService.isRunning,
+    runTask: async (_id, prompt) => (await chatService.send(prompt)).content,
+    onChange: () => broadcast('tasks:changed', { rerun: false }),
+  });
+}
 
 // ── Reminder delivery (v1.2) ────────────────────────────────────────────────
 // Fires through the OS notification channel, so a reminder reaches Master even
@@ -764,8 +800,64 @@ ipcMain.handle('chat:send', async (_event, raw: unknown): Promise<{ ok: boolean;
   }
 });
 
+ipcMain.handle('browse:open', async (_event, raw: unknown) => {
+  if (typeof raw !== 'string' || raw.trim() === '') return { ok: false, error: 'a URL is required' };
+  try {
+    const page = await browsePage(raw, globalThis.fetch);
+    return { ok: true, page };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('tasks:list', () => {
+  if (!taskStore) return { ok: false, error: 'task storage is unavailable', tasks: [] };
+  return { ok: true, tasks: taskStore.list(), counts: taskStore.counts(), running: taskRunner?.isActive ?? false };
+});
+
+ipcMain.handle('tasks:add', (_event, raw: unknown) => {
+  if (!taskStore) return { ok: false, error: 'task storage is unavailable' };
+  const payload = raw !== null && typeof raw === 'object' ? raw as { title?: unknown; detail?: unknown } : {};
+  if (typeof payload.title !== 'string') return { ok: false, error: 'a title is required' };
+  try {
+    const t = taskStore.add(payload.title, typeof payload.detail === 'string' ? payload.detail : '');
+    taskRunner?.pump();
+    return { ok: true, id: t.id };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('tasks:remove', (_event, raw: unknown) => {
+  if (!taskStore || typeof raw !== 'number') return { ok: false, error: 'invalid task id' };
+  return taskStore.remove(raw) ? { ok: true } : { ok: false, error: 'task not found or running' };
+});
+
+ipcMain.handle('tasks:rerun', (_event, raw: unknown) => {
+  if (!taskStore || typeof raw !== 'number') return { ok: false, error: 'invalid task id' };
+  return taskStore.requeue(raw) ? { ok: true } : { ok: false, error: 'only failed or finished tasks can be requeued' };
+});
+
+ipcMain.handle('tasks:start', () => {
+  if (taskRunner === null) return { ok: false, error: 'task storage is unavailable' };
+  const res = taskRunner.start();
+  return res.started ? { ok: true } : { ok: false, error: res.reason };
+});
+
+ipcMain.handle('tasks:stop', () => {
+  taskRunner?.stop();
+  return { ok: true };
+});
+
 ipcMain.handle('chat:cancel', (): { ok: boolean; error?: string } => {
   return chatService.cancel() ? { ok: true } : { ok: false, error: 'nothing is running' };
+});
+
+ipcMain.handle('chat:steer', (_event, raw: unknown): { ok: boolean; error?: string } => {
+  if (typeof raw !== 'string' || raw.trim() === '') return { ok: false, error: 'nothing to steer with' };
+  return chatService.steer(raw)
+    ? { ok: true }
+    : { ok: false, error: chatService.isRunning ? 'steering queue is full' : 'nothing is running' };
 });
 
 ipcMain.handle('chat:clear', (): { ok: boolean; error?: string } => {

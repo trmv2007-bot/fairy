@@ -674,3 +674,117 @@ html.f-orb-view .f-scanlines { display: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
 }
+
+/* ── Agent presence (v1.3) ───────────────────────────────────────────────
+   Avatar-sized on purpose: one glance tells Master the phase, a click
+   shows the honest step log. No dashboard. */
+.f-agent {
+  position: fixed; right: 18px; bottom: 44px; z-index: 40;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  font-family: var(--f-mono, monospace);
+}
+.f-agent-orb {
+  position: relative; width: 54px; height: 54px; padding: 0; cursor: pointer;
+  background: radial-gradient(circle at 50% 45%, rgba(var(--f-cyan-rgb), 0.22), rgba(4, 10, 18, 0.92) 70%);
+  border: 1px solid var(--f-line-hot);
+  clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+  display: grid; place-items: center;
+  transition: box-shadow 0.2s ease, filter 0.2s ease;
+}
+.f-agent-orb:hover { filter: brightness(1.15); }
+.f-agent-ring {
+  position: absolute; inset: 6px; border: 1px solid rgba(var(--f-cyan-rgb), 0.35);
+  clip-path: inherit; opacity: 0;
+}
+.f-agent.is-live .f-agent-ring {
+  opacity: 1; animation: f-agent-spin 2.4s linear infinite;
+  border-top-color: var(--f-cyan); border-right-color: transparent;
+}
+.f-agent.is-live .f-agent-orb { box-shadow: 0 0 18px rgba(var(--f-cyan-rgb), 0.35); }
+.f-agent-eye {
+  width: 16px; height: 16px; border-radius: 50%;
+  background: var(--f-cyan); box-shadow: 0 0 10px var(--f-cyan);
+  animation: f-agent-pulse 2.6s ease-in-out infinite;
+}
+.f-agent[data-phase='stopped'] .f-agent-eye { background: var(--f-warn); box-shadow: 0 0 10px var(--f-warn); }
+.f-agent[data-phase='done'] .f-agent-eye { opacity: 0.55; }
+.f-agent-code {
+  position: absolute; bottom: 3px; font-size: 7px; letter-spacing: 0.12em;
+  color: var(--f-muted); text-transform: uppercase;
+}
+.f-agent-caption {
+  display: flex; gap: 5px; align-items: baseline; font-size: 9px; letter-spacing: 0.16em;
+  text-transform: uppercase; color: var(--f-muted); white-space: nowrap;
+}
+.f-agent-caption b { color: var(--f-cyan); font-weight: 600; }
+.f-agent.is-open { align-items: flex-end; }
+.f-agent-panel {
+  width: min(320px, 78vw); margin-bottom: 8px; padding: 10px 12px 12px;
+  background: rgba(5, 12, 20, 0.97); border: 1px solid var(--f-line-hot);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+.f-agent-panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.f-agent-empty { margin: 0; font-size: 11px; color: var(--f-muted); line-height: 1.5; }
+.f-agent-log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 190px; overflow-y: auto; }
+.f-agent-log li { display: grid; grid-template-columns: 38px 62px minmax(0, 1fr); gap: 6px; font-size: 10px; line-height: 1.4; }
+.f-agent-log-code { color: var(--f-dim); font-variant-numeric: tabular-nums; }
+.f-agent-log-phase { color: var(--f-cyan); text-transform: uppercase; letter-spacing: 0.1em; font-size: 9px; }
+.f-agent-log-detail { color: var(--f-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-agent-log li[data-phase='steer'] .f-agent-log-phase { color: var(--f-warn); }
+.f-agent-open { margin-top: 10px; width: 100%; }
+@keyframes f-agent-spin { to { transform: rotate(360deg); } }
+@keyframes f-agent-pulse { 0%, 100% { opacity: 0.75; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .f-agent.is-live .f-agent-ring, .f-agent-eye { animation: none; }
+}
+
+/* ── Tasks + Browser (v1.3) ─────────────────────────────────────────────── */
+.f-tasks-note, .f-browser-note { margin: 4px 0 14px; font-size: 11px; line-height: 1.55; color: var(--f-muted); max-width: 62ch; }
+.f-task-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.f-task-detail { resize: vertical; min-height: 40px; font-family: inherit; }
+.f-task-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.f-tasks-empty { font-size: 12px; color: var(--f-muted); }
+.f-task-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.f-task-list li {
+  display: grid; grid-template-columns: 40px minmax(0, 1fr) 64px auto; gap: 8px; align-items: start;
+  padding: 9px 10px; border: 1px solid var(--f-line); background: rgba(255, 255, 255, 0.02);
+}
+.f-task-list li[data-status='running'] { border-color: var(--f-line-hot); box-shadow: inset 2px 0 0 var(--f-cyan); }
+.f-task-list li[data-status='failed'] { box-shadow: inset 2px 0 0 var(--f-warn); }
+.f-task-list li[data-status='done'] { opacity: 0.7; }
+.f-task-id { font-size: 10px; color: var(--f-dim); font-variant-numeric: tabular-nums; }
+.f-task-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.f-task-body b { font-size: 12px; font-weight: 600; }
+.f-task-body small { font-size: 10px; color: var(--f-muted); line-height: 1.45; overflow-wrap: anywhere; }
+.f-task-result { color: var(--f-ok); }
+.f-task-error { color: var(--f-warn); }
+.f-task-status { font-size: 9px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--f-cyan); }
+.f-task-tools { display: flex; gap: 4px; }
+.f-task-tools .f-btn { padding: 2px 7px; font-size: 10px; }
+
+.f-browser { display: flex; flex-direction: column; gap: 10px; }
+.f-browser-bar { display: flex; align-items: center; gap: 8px; }
+.f-browser-input { flex: 1 1 auto; min-width: 0; }
+.f-browser-error { padding: 8px 10px; border-left: 2px solid var(--f-warn); background: rgba(255, 191, 94, 0.08); font-size: 11px; color: var(--f-warn); }
+.f-browser-page { border: 1px solid var(--f-line); background: rgba(3, 9, 15, 0.6); padding: 12px 14px; }
+.f-browser-title { margin: 0 0 4px; font-size: 15px; font-weight: 600; line-height: 1.3; }
+.f-browser-meta { display: flex; gap: 10px; font-size: 9px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--f-dim); margin-bottom: 10px; }
+.f-browser-text { font-size: 12px; line-height: 1.65; color: var(--f-muted); white-space: pre-wrap; max-height: 260px; overflow-y: auto; }
+.f-browser-links { margin-top: 14px; border-top: 1px solid var(--f-line); padding-top: 10px; }
+.f-browser-links ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.f-browser-links li { position: relative; display: flex; align-items: center; }
+.f-browser-links li button {
+  flex: 1 1 auto; display: flex; justify-content: space-between; gap: 10px; align-items: baseline;
+  background: none; border: 0; padding: 5px 6px; cursor: pointer; text-align: left; color: var(--f-text);
+  font-family: inherit; font-size: 11px;
+}
+.f-browser-links li button:hover { background: rgba(var(--f-cyan-rgb), 0.08); }
+.f-browser-links li[data-cursor='true'] button { background: rgba(var(--f-cyan-rgb), 0.14); outline: 1px solid var(--f-line-hot); }
+.f-browser-link-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-browser-link-host { font-size: 9px; color: var(--f-dim); flex: 0 0 auto; }
+.f-cursor {
+  position: absolute; left: -14px; color: var(--f-cyan); font-size: 12px;
+  text-shadow: 0 0 8px var(--f-cyan); animation: f-cursor-in 0.22s ease both;
+}
+.f-browser-click { margin: 8px 0 0; font-size: 10px; color: var(--f-cyan); letter-spacing: 0.1em; }
+@keyframes f-cursor-in { from { transform: translate(-8px, 6px); opacity: 0; } to { transform: none; opacity: 1; } }

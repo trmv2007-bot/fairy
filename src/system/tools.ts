@@ -86,6 +86,14 @@ export interface SystemDeps {
   webSearch(query: string): Promise<string>;
   /** Read one public page; resolves to a labelled text extract. */
   webFetch(url: string): Promise<string>;
+  /** Multi-source research (v1.3): three angles plus the pages that survive. */
+  research(question: string): Promise<string>;
+  /** Durable task queue (v1.3). */
+  tasks: {
+    add(title: string, detail: string): { id: number };
+    list(): { id: number; title: string; status: string }[];
+    requeue(id: number): boolean;
+  };
   /** Durable reminders (v1.2). Injected so the tool layer stays storage-free. */
   reminders: {
     add(text: string, dueAt: number): { id: number; dueAt: number };
@@ -341,6 +349,44 @@ const SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'research',
+    label: 'deep research',
+    risk: 'read',
+    description:
+      'Research a question across three angles: run this when a single web_search is not enough, or ' +
+      'when Master asks to look into something properly. Returns dated news findings and readable ' +
+      'extracts from the pages that survived, with sources. Slower than web_search (about six ' +
+      'requests, a few seconds). After it, synthesise and cite; do not invent what the brief omits.',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'the question to research', minLength: 3, maxLength: 300 },
+      },
+      required: ['question'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'task',
+    label: 'task queue',
+    risk: 'act',
+    description:
+      'Maintain the durable task queue Master can run one at a time. op:"add" records work for later, ' +
+      'op:"list" shows the queue with statuses, op:"requeue" puts a failed or finished task back in line. ' +
+      'Add tasks when Master describes multi-step work; never claim a queued task is done until it is.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['add', 'list', 'requeue'], description: 'operation' },
+        title: { type: 'string', description: 'short task title (op:add)', maxLength: 200 },
+        detail: { type: 'string', description: 'optional instructions (op:add)', maxLength: 2000 },
+        id: { type: 'number', description: 'task id (op:requeue)' },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 // ── Registry ────────────────────────────────────────────────────────────────
@@ -435,6 +481,8 @@ export class ToolRegistry {
         case 'web_search': return await this.webSearchTool(args, started);
         case 'web_fetch': return await this.webFetchTool(args, started);
         case 'reminder': return await this.reminderTool(args, started);
+        case 'research': return await this.researchTool(args, started);
+        case 'task': return await this.taskTool(args, started);
         default: throw new Error(`unhandled tool '${name}'`);
       }
     } catch (e) {
@@ -706,6 +754,38 @@ export class ToolRegistry {
       `exit ${r.code}${r.timedOut ? ' (timed out)' : ''} · ${capString(command, 40)}`,
       started,
     );
+  }
+
+  // ── Research + task queue ─────────────────────────────────────────────────
+
+  private async researchTool(args: Record<string, unknown>, started: number): Promise<ToolExecResult> {
+    const question = this.str(args, 'question', 300);
+    const began = Date.now();
+    const brief = await this.deps.research(question);
+    return result(true, { question, elapsedMs: Date.now() - began, brief },
+      `research · ${capString(question, 52)} · ${Math.round((Date.now() - began) / 1000)}s`, started);
+  }
+
+  private async taskTool(args: Record<string, unknown>, started: number): Promise<ToolExecResult> {
+    const op = this.str(args, 'op', 12);
+    if (op === 'add') {
+      const title = this.str(args, 'title', 200);
+      const detail = typeof args['detail'] === 'string' ? args['detail'].slice(0, 2000) : '';
+      const created = this.deps.tasks.add(title, detail);
+      return result(true, { id: created.id, title, queued: true }, `task #${created.id} · ${capString(title, 48)}`, started);
+    }
+    if (op === 'list') {
+      const tasks = this.deps.tasks.list();
+      return result(true, { count: tasks.length, tasks }, `tasks · ${tasks.length}`, started);
+    }
+    if (op === 'requeue') {
+      const raw = args['id'];
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) throw new Error("op:'requeue' needs a numeric 'id'");
+      const ok2 = this.deps.tasks.requeue(Math.trunc(raw));
+      return result(ok2, { id: Math.trunc(raw), requeued: ok2 },
+        ok2 ? `task #${Math.trunc(raw)} requeued` : `task #${Math.trunc(raw)} cannot be requeued`, started);
+    }
+    throw new Error(`unknown task op '${op}'`);
   }
 
   // ── Reminders ─────────────────────────────────────────────────────────────

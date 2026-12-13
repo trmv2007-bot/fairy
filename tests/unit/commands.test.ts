@@ -103,8 +103,8 @@ describe('command metadata', () => {
 });
 
 describe('capability matrix', () => {
-  it('lists all eleven hands (eight local, two internet, one reminder) with honest gating', () => {
-    expect(HANDS).toHaveLength(11);
+  it('lists every hand (OS, internet, reminder, research, tasks) with honest gating', () => {
+    expect(HANDS).toHaveLength(13);
     expect(HANDS.filter(h => WEB_HANDS.some(w => w.tool === h.tool))).toHaveLength(2);
     expect(HANDS.find(h => h.tool === 'reminder')?.effect).toBe('act');
     const gated = HANDS.filter(h => h.gated).map(h => h.tool);

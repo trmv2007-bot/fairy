@@ -393,6 +393,56 @@ async function readTextBody(response, limit) {
   return total.slice(0, limit);
 }
 
+export function extractTitle(html) {
+  const og = /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i.exec(html);
+  const t = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  return htmlToText(og?.[1] ?? t?.[1] ?? '').slice(0, 160);
+}
+
+export function parseLinks(html, base, limit = 24) {
+  let root;
+  try { root = new URL(base); } catch { return []; }
+  const seen = new Set();
+  const out = [];
+  for (const m of html.matchAll(/<a\s[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const label = htmlToText(m[2] ?? '').replace(/\s+/g, ' ').trim();
+    if (label.length < 2) continue;
+    let url;
+    try { url = new URL(m[1] ?? '', root); } catch { continue; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+    const key = url.toString();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ text: label.slice(0, 120), href: key });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** Reader-mode browse: text plus links, no scripts executed. */
+export async function browsePage(rawUrl) {
+  const url = assertPublicUrl(rawUrl.trim());
+  const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined;
+  const res = await fetch(url.toString(), {
+    redirect: 'follow',
+    headers: { accept: 'text/html,application/xhtml+xml,text/plain;q=0.9', 'user-agent': 'Fairy/1.3 (+reader)' },
+    ...(signal ? { signal } : {}),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${url.hostname}`);
+  const type = res.headers.get('content-type') ?? '';
+  const body = await readTextBody(res, 512 * 1024);
+  const isHtml = /html|xml/i.test(type);
+  const text = (isHtml ? htmlToText(body) : body).replace(/\n{3,}/g, '\n\n').trim().slice(0, 6_000);
+  if (text === '') throw new Error('page returned no readable text');
+  return {
+    url: url.toString(),
+    title: isHtml ? (extractTitle(body) || url.hostname) : url.hostname,
+    text,
+    links: isHtml ? parseLinks(body, url.toString()) : [],
+    at: new Date().toISOString(),
+  };
+}
+
 function unaugmentGoogleLink(link) {
   // Google News links are redirect wrappers; keep them, but prefer the publisher
   // when the feed exposes one.
@@ -606,7 +656,9 @@ export function previewApiPlugin() {
               chat: true,
               reverseGeo: true,
               web: true,
-              tools: ['web_search', 'web_fetch'],
+              tools: ['web_search', 'web_fetch', 'research', 'reminder', 'task'],
+              browse: true,
+              tasks: true,
             });
           }
           if (url.pathname === '/chat' && req.method === 'POST') return await handleChat(req, res);
@@ -617,6 +669,16 @@ export function previewApiPlugin() {
             const result = await webSearch(q).catch(err => `SEARCH FAILED: ${err instanceof Error ? err.message : String(err)}`);
             const failed = result.startsWith('SEARCH FAILED');
             return json(res, failed ? 502 : 200, { ok: !failed, result });
+          }
+          if (url.pathname === '/browse' && req.method === 'GET') {
+            const target = url.searchParams.get('url') ?? '';
+            if (target.trim() === '') return json(res, 400, { ok: false, error: 'url is required' });
+            try {
+              const page = await browsePage(target);
+              return json(res, 200, { ok: true, page });
+            } catch (err) {
+              return json(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) });
+            }
           }
           if (url.pathname === '/fetch' && req.method === 'GET') {
             const target = url.searchParams.get('url') ?? '';

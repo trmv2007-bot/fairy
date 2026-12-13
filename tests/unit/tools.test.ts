@@ -35,6 +35,12 @@ function fakeDeps(over: Partial<SystemDeps> = {}): SystemDeps {
     now: () => Date.now(),
     webSearch: async (q: string) => `web_search("${q}") at 2026-12-12T00:00:00.000Z\n\nNEWS: stub`,
     webFetch: async (u: string) => `web_fetch(${u}) at 2026-12-12T00:00:00.000Z\n\nstub page`,
+    research: async (q: string) => `deep_research("${q}") at 2026-12-12T00:00:00.000Z`,
+    tasks: {
+      add: (title: string) => ({ id: 1, title } as { id: number }),
+      list: () => [{ id: 1, title: 'stub', status: 'queued' }],
+      requeue: () => true,
+    },
     reminders: {
       add: (text: string, dueAt: number) => ({ id: 1, dueAt, text } as { id: number; dueAt: number }),
       pending: () => [{ id: 1, text: 'stub', dueAt: 1_800_000_000_000 }],
@@ -48,15 +54,16 @@ const noGate = { allowCommandExecution: false };
 const armed = { allowCommandExecution: true };
 
 describe('ToolRegistry specs', () => {
-  it('exposes eleven tools with JSON-serializable OpenAI declarations', () => {
+  it('exposes thirteen tools with JSON-serializable OpenAI declarations', () => {
     const reg = new ToolRegistry(fakeDeps());
     const specs = reg.specs();
     expect(specs.map(s => s.name).sort()).toEqual([
       'command_run', 'fs_read_text', 'fs_search', 'net_diagnostics',
-      'power_status', 'reminder', 'shell_open', 'system_info', 'web_fetch', 'web_search', 'window_list',
+      'power_status', 'reminder', 'research', 'shell_open', 'system_info', 'task',
+      'web_fetch', 'web_search', 'window_list',
     ]);
     const decl = reg.declarations();
-    expect(decl.length).toBe(11);
+    expect(decl.length).toBe(13);
     for (const d of decl) {
       expect(d.type).toBe('function');
       expect(d.function.name.length).toBeGreaterThan(0);
@@ -71,7 +78,7 @@ describe('ToolRegistry specs', () => {
     const reg = new ToolRegistry(fakeDeps());
     const acts = reg.specs().filter(s => s.risk === 'act').map(s => s.name);
     // reminder is act-risk: it writes durable state even though it is harmless.
-    expect(acts.sort()).toEqual(['command_run', 'reminder', 'shell_open']);
+    expect(acts.sort()).toEqual(['command_run', 'reminder', 'shell_open', 'task']);
   });
 });
 

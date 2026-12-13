@@ -153,45 +153,55 @@ function withTimeout(ms: number): AbortSignal | undefined {
   return typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(ms) : undefined;
 }
 
-/** Live search across Google News and Wikipedia. Resolves to evidence text. */
-export async function searchWeb(
+export interface StructuredSearch {
+  query: string;
+  news: NewsItem[];
+  wiki: WikiItem[];
+  failures: string[];
+}
+
+/** The index calls behind searchWeb, unmixed, so callers can read the pages. */
+export async function searchStructured(
   query: string,
   fetchImpl: typeof fetch,
-  now: () => Date = () => new Date(),
-): Promise<string> {
+): Promise<StructuredSearch> {
   const q = query.trim().slice(0, 200);
   if (q === '') throw new Error('query is required');
-
   const newsUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-US&gl=US&ceid=US:en`;
   const wikiUrl = 'https://en.wikipedia.org/w/api.php?action=query&list=search' +
     `&srsearch=${encodeURIComponent(q)}&format=json&srlimit=5`;
-
   const failures: string[] = [];
   const signal = withTimeout(SEARCH_TIMEOUT_MS);
-
   const [newsRes, wikiRes] = await Promise.allSettled([
     fetchImpl(newsUrl, { headers: { accept: 'application/rss+xml' }, ...(signal ? { signal } : {}) }),
     fetchImpl(wikiUrl, { headers: { accept: 'application/json' }, ...(signal ? { signal } : {}) }),
   ]);
-
   let news: NewsItem[] = [];
   if (newsRes.status === 'fulfilled' && newsRes.value.ok) {
     news = parseNewsRss(await readCapped(newsRes.value, MAX_BYTES));
   } else {
     failures.push('news feed');
   }
-
   let wiki: WikiItem[] = [];
   if (wikiRes.status === 'fulfilled' && wikiRes.value.ok) {
     wiki = parseWikiSearch(await wikiRes.value.json().catch(() => null));
   } else {
     failures.push('encyclopedia');
   }
+  return { query: q, news, wiki, failures };
+}
 
-  if (news.length === 0 && wiki.length === 0 && failures.length === 2) {
+/** Live search across Google News and Wikipedia. Resolves to evidence text. */
+export async function searchWeb(
+  query: string,
+  fetchImpl: typeof fetch,
+  now: () => Date = () => new Date(),
+): Promise<string> {
+  const result = await searchStructured(query, fetchImpl);
+  if (result.news.length === 0 && result.wiki.length === 0 && result.failures.length === 2) {
     throw new Error('the search index could not be reached');
   }
-  return formatSearchEvidence(q, news, wiki, now(), failures);
+  return formatSearchEvidence(result.query, result.news, result.wiki, now(), result.failures);
 }
 
 /** Read one public page and return a labelled text extract. */
@@ -219,4 +229,89 @@ export async function fetchPage(
   if (cleaned === '') throw new Error('page returned no readable text');
 
   return `web_fetch(${url.toString()}) at ${now().toISOString()}\nsource: ${url.hostname} · ${contentType || 'unknown type'}\n\n${cleaned}`;
+}
+
+// ── Browsing (v1.3) ────────────────────────────────────────────────────────
+// Fairy's browser is a reader, not a renderer: it fetches a page, extracts
+// readable text and the links that exist, then navigates by following one. No
+// scripts run, no pixels are trusted, and every hop is URL-guarded.
+
+export interface BrowsedLink {
+  text: string;
+  href: string;
+}
+
+export interface BrowsedPage {
+  url: string;
+  title: string;
+  text: string;
+  links: BrowsedLink[];
+  at: string;
+}
+
+export function extractTitle(html: string): string {
+  const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const og = /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i.exec(html);
+  const raw = og?.[1] ?? match?.[1] ?? '';
+  return htmlToText(raw).slice(0, 160);
+}
+
+/** Absolute http(s) links on the page, deduped by href, most visible first. */
+export function parseLinks(html: string, base: string, limit = 24): BrowsedLink[] {
+  let root: URL;
+  try {
+    root = new URL(base);
+  } catch {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: BrowsedLink[] = [];
+  for (const match of html.matchAll(/<a\s[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const rawHref = match[1] ?? '';
+    const label = htmlToText(match[2] ?? '').replace(/\s+/g, ' ').trim();
+    if (label.length < 2) continue;
+    let url: URL;
+    try {
+      url = new URL(rawHref, root);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
+    const key = url.toString();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ text: label.slice(0, 120), href: key });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export async function browsePage(
+  rawUrl: string,
+  fetchImpl: typeof fetch,
+  now: () => Date = () => new Date(),
+): Promise<BrowsedPage> {
+  const url = assertPublicUrl(rawUrl.trim());
+  const signal = withTimeout(FETCH_TIMEOUT_MS);
+  const response = await fetchImpl(url.toString(), {
+    redirect: 'follow',
+    headers: {
+      accept: 'text/html,application/xhtml+xml,text/plain;q=0.9',
+      'user-agent': 'Fairy/1.3 (+reader)',
+    },
+    ...(signal ? { signal } : {}),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${url.hostname}`);
+  const contentType = response.headers.get('content-type') ?? '';
+  const body = await readCapped(response, MAX_BYTES);
+  const isHtml = /html|xml/i.test(contentType);
+  const text = (isHtml ? htmlToText(body) : body).replace(/\n{3,}/g, '\n\n').trim().slice(0, MAX_EXTRACT);
+  if (text === '') throw new Error('page returned no readable text');
+  return {
+    url: url.toString(),
+    title: isHtml ? extractTitle(body) || url.hostname : url.hostname,
+    text,
+    links: isHtml ? parseLinks(body, url.toString()) : [],
+    at: now().toISOString(),
+  };
 }

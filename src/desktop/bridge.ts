@@ -1,10 +1,10 @@
 // Shared IPC contract between the Electron main process and the renderer.
 // Types only — imported by preload (type-only, erased at runtime) and the UI.
 // The renderer has NO Node access: everything it can do is listed here.
-import type { ToolActivityEvent } from './chat.js';
+import type { ToolActivityEvent, TurnStep } from './chat.js';
 import type { SystemSnapshot } from '../system/tools.js';
 
-export type { ToolActivityEvent, SystemSnapshot };
+export type { ToolActivityEvent, TurnStep, SystemSnapshot };
 
 export interface ProviderWire {
   endpointId: string;
@@ -140,6 +140,40 @@ export interface ReminderDueEvent {
   dueAt: number;
 }
 
+export interface TaskWire {
+  id: number;
+  title: string;
+  detail: string;
+  status: 'queued' | 'running' | 'done' | 'failed';
+  result: string | null;
+  error: string | null;
+  updatedAt: number;
+}
+
+export interface TasksResult {
+  ok: boolean;
+  error?: string;
+  tasks: TaskWire[];
+  counts?: Record<string, number>;
+  running?: boolean;
+}
+
+export interface BrowsedLinkWire { text: string; href: string }
+
+export interface BrowsedPageWire {
+  url: string;
+  title: string;
+  text: string;
+  links: BrowsedLinkWire[];
+  at: string;
+}
+
+export interface BrowseResult {
+  ok: boolean;
+  error?: string;
+  page?: BrowsedPageWire;
+}
+
 export interface SimpleResult {
   ok: boolean;
   error?: string;
@@ -168,6 +202,8 @@ export interface FairyBridge {
     send(text: string): Promise<ChatSendResult>;
     /** Stop the turn in flight; no further tool call is started after this. */
     cancel(): Promise<SimpleResult>;
+    /** Correct the turn in flight; delivered at the next model boundary. */
+    steer(text: string): Promise<SimpleResult>;
     /** Archives the live conversation and starts fresh — nothing durable is deleted. */
     clear(): Promise<SimpleResult>;
     /** Durable conversation list, newest first. */
@@ -188,6 +224,21 @@ export interface FairyBridge {
     onToolActivity(cb: (e: ToolActivityEvent) => void): () => void;
     /** Fires when a reminder comes due (also delivered as an OS notification). */
     onReminder(cb: (e: ReminderDueEvent) => void): () => void;
+    /** Phase transitions inside a turn: the live process feed. */
+    onStep(cb: (e: TurnStep) => void): () => void;
+  };
+  tasks: {
+    list(): Promise<TasksResult>;
+    add(title: string, detail: string): Promise<SimpleResult & { id?: number }>;
+    remove(id: number): Promise<SimpleResult>;
+    rerun(id: number): Promise<SimpleResult>;
+    start(): Promise<SimpleResult>;
+    stop(): Promise<SimpleResult>;
+    onChange(cb: () => void): () => void;
+  };
+  browse: {
+    /** Fetch a page through Fairy's reader (text + links, URL-guarded). */
+    open(url: string): Promise<BrowseResult>;
   };
   system: {
     /** Real device readout for the Status HUD — measured in the main process. */

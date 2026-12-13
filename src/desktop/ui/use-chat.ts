@@ -6,7 +6,7 @@
 // v0.6: durable transcripts — resumes the latest conversation on mount and
 // exposes the archived-conversation list (search / open / delete).
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ChatMessageWire, ConversationWire, ToolActivityEvent } from '../bridge.js';
+import type { ChatMessageWire, ConversationWire, ToolActivityEvent, TurnStep } from '../bridge.js';
 import { speak, cancelSpeech, speechAvailable, pickVoice } from './voice.js';
 
 export interface ToolChip {
@@ -16,6 +16,15 @@ export interface ToolChip {
   status: 'start' | 'ok' | 'error';
   durationMs?: number;
   summary?: string;
+}
+
+/** One line of the live process feed. */
+export interface StepLine {
+  key: number;
+  phase: TurnStep['phase'];
+  detail?: string;
+  elapsedMs: number;
+  at: number;
 }
 
 export interface ChatController {
@@ -31,6 +40,10 @@ export interface ChatController {
   send(text: string): Promise<void>;
   /** Stops the turn in flight; text already shown is kept. */
   stop(): Promise<void>;
+  /** Corrects the turn in flight at the next boundary. False = send instead. */
+  steer(text: string): Promise<boolean>;
+  /** Live phase log for the current turn, oldest first. */
+  steps: StepLine[];
   /** Archives the live conversation and starts fresh (nothing durable deleted). */
   clear(): Promise<void>;
   /** Reload the conversation list. */
@@ -53,6 +66,8 @@ export function useChat(): ChatController {
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tools, setTools] = useState<ToolChip[]>([]);
+  const [steps, setSteps] = useState<StepLine[]>([]);
+  const stepSeq = useRef(0);
   const [conversations, setConversations] = useState<ConversationWire[]>([]);
   const [activeConversationId, setActiveConversationId] = useState('');
   const [voiceOn, setVoiceOn] = useState<boolean>(() => {
@@ -94,6 +109,7 @@ export function useChat(): ChatController {
     if (trimmed.length === 0 || streamingRef.current) return;
     setError(null);
     setTools([]); // one activity log per outgoing turn
+    setSteps([]);
     const localId = 'local_' + Date.now().toString(36);
     setMessages(m => [...m, { id: localId, role: 'user', content: trimmed }]);
     setStreaming(true);
@@ -130,6 +146,15 @@ export function useChat(): ChatController {
       });
     });
     const offTool = window.fairy.chat.onToolActivity(applyToolEvent);
+    const offStep = window.fairy.chat.onStep((e: TurnStep) => {
+      setSteps(prev => [...prev, {
+        key: ++stepSeq.current,
+        phase: e.phase,
+        ...(e.detail !== undefined ? { detail: e.detail } : {}),
+        elapsedMs: e.elapsedMs,
+        at: e.at,
+      }].slice(-40));
+    });
     try {
       const res = await window.fairy.chat.send(trimmed);
       if (res.ok && res.message) {
@@ -163,6 +188,7 @@ export function useChat(): ChatController {
     } finally {
       off();
       offTool();
+      offStep();
       setStreaming(false);
       streamingRef.current = false;
     }
@@ -171,6 +197,20 @@ export function useChat(): ChatController {
   const stop = useCallback(async () => {
     try { await window.fairy.chat.cancel(); } catch { /* already finished */ }
   }, []);
+
+  const steer = useCallback(async (text: string): Promise<boolean> => {
+    if (text.trim() === '') return false;
+    try {
+      const res = await window.fairy.chat.steer(text);
+      if (res.ok) {
+        void refreshConversations();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [refreshConversations]);
 
   const clear = useCallback(async () => {
     const res = await window.fairy.chat.clear();
@@ -240,7 +280,7 @@ export function useChat(): ChatController {
   }, []);
 
   return {
-    messages, streaming, error, tools, send, stop, clear,
+    messages, streaming, error, tools, send, stop, steer, steps, clear,
     conversations, activeConversationId,
     refreshConversations, openConversation, searchConversations, deleteConversation,
     voiceOn, voiceSupported, toggleVoice,

@@ -4,6 +4,7 @@
 // app (Electron always exposes window.fairy), and clearly labelled SIMULATION in
 // the UI. Replies are scripted; nothing here touches credentials or the OS.
 import type {
+  BrowseResult,
   ChatChunkEvent,
   ChatMessageWire,
   ChatSendResult,
@@ -18,6 +19,8 @@ import type {
   SettingsResult,
   SimpleResult,
   SystemSnapshot,
+  TasksResult,
+  TaskWire,
 } from '../bridge.js';
 import { readBrowserSpecs, resolveLocation, refineLocation } from './environment.js';
 import { loadTranscript, memoryDigest, saveTranscript } from './preview-memory.js';
@@ -93,8 +96,67 @@ export function installDemoBridge(): void {
   const conversations: { id: string; title: string; updatedAt: number; messageCount: number }[] = [];
   const chunkSubs = new Set<(e: ChatChunkEvent) => void>();
   const reminderSubs = new Set<(e: { id: number; text: string; dueAt: number }) => void>();
+  // ── Preview task queue (v1.3): same shape as Electron, localStorage-backed ──
+  const TASK_KEY = 'fairy.tasks.v1';
+  const taskSubs = new Set<() => void>();
+  const loadTasks = (): TaskWire[] => {
+    try {
+      const raw = globalThis.localStorage?.getItem(TASK_KEY);
+      if (raw === null || raw === undefined) return [];
+      const parsed = JSON.parse(raw) as TaskWire[];
+      return Array.isArray(parsed) ? parsed.filter(t => typeof t?.title === 'string') : [];
+    } catch { return []; }
+  };
+  let tasks = loadTasks();
+  let queueRunning = false;
+  const saveTasks = (): void => {
+    try { globalThis.localStorage?.setItem(TASK_KEY, JSON.stringify(tasks.slice(-60))); } catch { /* private mode */ }
+    for (const cb of taskSubs) cb();
+  };
+  const nextTask = (): TaskWire | undefined => tasks.find(t => t.status === 'queued');
+  const runQueue = async (): Promise<void> => {
+    if (queueRunning) return;
+    queueRunning = true;
+    saveTasks();
+    try {
+      for (;;) {
+        if (!queueRunning) break;
+        const task = nextTask();
+        if (task === undefined) break;
+        task.status = 'running';
+        task.updatedAt = Date.now();
+        saveTasks();
+        const prompt = task.detail.trim() === ''
+          ? `Execute queued task #${task.id}: ${task.title}. Work it now and end with one short completion line.`
+          : `Execute queued task #${task.id}: ${task.title}\n\nDetail from Master:\n${task.detail}\n\nWork it now and end with one short completion line.`;
+        const res = await window.fairy.chat.send(prompt);
+        if (res.ok || res.cancelled === true) {
+          task.status = 'done';
+          task.result = (res.message?.content ?? res.partial ?? 'completed').slice(0, 400);
+          task.updatedAt = Date.now();
+        } else {
+          task.status = 'failed';
+          task.error = res.error ?? 'execution failed';
+          task.updatedAt = Date.now();
+          queueRunning = false;
+        }
+        saveTasks();
+      }
+    } finally {
+      queueRunning = false;
+      saveTasks();
+    }
+  };
+
+  const stepSubs = new Set<(e: { messageId: string; phase: string; detail?: string; elapsedMs: number; at: number }) => void>();
+  const emitStep = (messageId: string, phase: string, detail?: string): void => {
+    for (const cb of stepSubs) {
+      cb({ messageId, phase, ...(detail !== undefined ? { detail } : {}), elapsedMs: 0, at: Date.now() });
+    }
+  };
   // Stop support for the preview shell: one turn at a time, cancellable.
   let cancelled = false;
+  const pendingSteers: string[] = [];
   let activeAbort: AbortController | null = null;
   const stateSubs = new Set<(e: RuntimeStateEvent) => void>();
   const brokerSubs = new Set<(e: { online: boolean }) => void>();
@@ -250,6 +312,12 @@ export function installDemoBridge(): void {
       },
     },
     chat: {
+      steer: async (text: string): Promise<SimpleResult> => {
+        if (!cancelled) return { ok: false, error: 'nothing is running' };
+        // The preview has no tool loop to steer; note it honestly.
+        pendingSteers.push(text);
+        return { ok: true };
+      },
       cancel: async (): Promise<SimpleResult> => {
         if (activeAbort === null && !cancelled) return { ok: false, error: 'nothing is running' };
         cancelled = true;
@@ -267,6 +335,7 @@ export function installDemoBridge(): void {
         persist();
         const messageId = `demo_a_${++seq}`;
         emitState('thinking');
+        emitStep(messageId, 'route', 'preview link · keyless');
 
         // Live route: stream from the dev-only bridge, grounded in measured facts.
         if (mode === 'live') {
@@ -290,6 +359,7 @@ export function installDemoBridge(): void {
               throw new Error(detail?.error ?? `preview link ${res.status}`);
             }
             emitState('working');
+            emitStep(messageId, 'think', 'upstream accepted · streaming');
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
@@ -330,6 +400,7 @@ export function installDemoBridge(): void {
             if (conversations.length === 0) {
               conversations.unshift({ id: conversationId, title: built.slice(0, 42), updatedAt: Date.now(), messageCount: messages.length });
             }
+            emitStep(messageId, stopNow ? 'stopped' : 'done');
             emitState('idle');
             return stopNow
               ? { ok: false, cancelled: true, partial: built, error: 'stopped' }
@@ -387,6 +458,7 @@ export function installDemoBridge(): void {
             messageCount: messages.length,
           });
         }
+        emitStep(messageId, wasStopped ? 'stopped' : 'done');
         emitState('idle');
         return wasStopped
           ? { ok: false, cancelled: true, partial: built, error: 'stopped' }
@@ -429,6 +501,67 @@ export function installDemoBridge(): void {
       // The preview has no durable reminders; the subscription exists so the
       // same UI code runs in both shells.
       onReminder: (cb) => subscribe(reminderSubs, cb),
+      onStep: (cb) => subscribe(stepSubs, cb),
+    },
+    tasks: {
+      list: async (): Promise<TasksResult> => ({
+        ok: true,
+        tasks: tasks.map(t => ({ ...t })),
+        counts: tasks.reduce<Record<string, number>>((acc, t) => { acc[t.status] = (acc[t.status] ?? 0) + 1; return acc; }, {}),
+        running: queueRunning,
+      }),
+      add: async (title: string, detail: string): Promise<SimpleResult & { id?: number }> => {
+        const clean = title.trim();
+        if (clean === '') return { ok: false, error: 'a title is required' };
+        const id = (tasks.at(-1)?.id ?? 0) + 1;
+        tasks.push({ id, title: clean.slice(0, 200), detail: detail.slice(0, 2000), status: 'queued', result: null, error: null, updatedAt: Date.now() });
+        saveTasks();
+        return { ok: true, id };
+      },
+      remove: async (id: number): Promise<SimpleResult> => {
+        const before = tasks.length;
+        tasks = tasks.filter(t => !(t.id === id && t.status !== 'running'));
+        saveTasks();
+        return tasks.length < before ? { ok: true } : { ok: false, error: 'task not found or running' };
+      },
+      rerun: async (id: number): Promise<SimpleResult> => {
+        const task = tasks.find(t => t.id === id);
+        if (task === undefined || (task.status !== 'failed' && task.status !== 'done')) {
+          return { ok: false, error: 'only failed or finished tasks can be requeued' };
+        }
+        task.status = 'queued';
+        task.result = null;
+        task.error = null;
+        task.updatedAt = Date.now();
+        saveTasks();
+        return { ok: true };
+      },
+      start: async (): Promise<SimpleResult> => {
+        if (queueRunning) return { ok: false, error: 'the queue is already running' };
+        if (nextTask() === undefined) return { ok: false, error: 'nothing is queued' };
+        void runQueue();
+        return { ok: true };
+      },
+      stop: async (): Promise<SimpleResult> => {
+        queueRunning = false;
+        saveTasks();
+        return { ok: true };
+      },
+      onChange: (cb: () => void) => {
+        taskSubs.add(cb);
+        return () => { taskSubs.delete(cb); };
+      },
+    },
+    browse: {
+      open: async (target: string): Promise<BrowseResult> => {
+        try {
+          const res = await fetch(`/api/browse?url=${encodeURIComponent(target)}`);
+          const data = await res.json() as BrowseResult;
+          return data;
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : 'browse failed' };
+        }
+      },
     },
     system: {
       snapshot: async (): Promise<{ ok: boolean; snapshot: SystemSnapshot }> => {

@@ -9,6 +9,7 @@ import type {
   ReminderDueEvent,
   RuntimeStateEvent,
   SaveProviderPayload,
+  TurnStep,
   ToolActivityEvent,
 } from './bridge.js';
 
@@ -37,6 +38,7 @@ const bridge: FairyBridge = {
   chat: {
     send: (text: string) => ipcRenderer.invoke('chat:send', text),
     cancel: () => ipcRenderer.invoke('chat:cancel'),
+    steer: (text: string) => ipcRenderer.invoke('chat:steer', text),
     clear: () => ipcRenderer.invoke('chat:clear'),
     history: (limit?: number) => ipcRenderer.invoke('chat:history', limit),
     search: (query: string) => ipcRenderer.invoke('chat:search', query),
@@ -47,6 +49,19 @@ const bridge: FairyBridge = {
     onBrokerState: (cb: (e: BrokerStateEvent) => void) => subscribe<BrokerStateEvent>('broker:state', cb),
     onToolActivity: (cb: (e: ToolActivityEvent) => void) => subscribe<ToolActivityEvent>('chat:tool', cb),
     onReminder: (cb: (e: ReminderDueEvent) => void) => subscribe<ReminderDueEvent>('chat:reminder', cb),
+    onStep: (cb: (e: TurnStep) => void) => subscribe<TurnStep>('chat:step', cb),
+  },
+  tasks: {
+    list: () => ipcRenderer.invoke('tasks:list'),
+    add: (title: string, detail: string) => ipcRenderer.invoke('tasks:add', { title, detail }),
+    remove: (id: number) => ipcRenderer.invoke('tasks:remove', id),
+    rerun: (id: number) => ipcRenderer.invoke('tasks:rerun', id),
+    start: () => ipcRenderer.invoke('tasks:start'),
+    stop: () => ipcRenderer.invoke('tasks:stop'),
+    onChange: (cb: () => void) => subscribe<null>('tasks:changed', () => cb()),
+  },
+  browse: {
+    open: (url: string) => ipcRenderer.invoke('browse:open', url),
   },
   system: {
     snapshot: () => ipcRenderer.invoke('system:snapshot'),

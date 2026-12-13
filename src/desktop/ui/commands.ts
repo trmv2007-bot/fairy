@@ -27,7 +27,9 @@ export type LocalAction =
   | 'readurl'
   | 'remember'
   | 'memory'
-  | 'forget';
+  | 'forget'
+  | 'browse'
+  | 'tasks';
 
 export interface CommandSpec {
   /** Typed after the slash. */
@@ -241,6 +243,31 @@ export const COMMANDS: CommandSpec[] = [
     prompt: () => 'List my pending reminders with their local times.',
   },
   {
+    name: 'browse',
+    args: 'example.com',
+    summary: "Open Fairy's reader on a page and show where she clicks",
+    category: 'network',
+    effect: 'local',
+    local: 'browse',
+  },
+  {
+    name: 'tasks',
+    summary: 'Open the task queue',
+    category: 'session',
+    effect: 'local',
+    local: 'tasks',
+  },
+  {
+    name: 'research',
+    args: 'fusion energy startups',
+    summary: 'Deep research: three angles, pages read, sources cited',
+    category: 'network',
+    effect: 'model',
+    prompt: (args) => args.trim() === ''
+      ? 'Ask me what to research in depth.'
+      : `Research this properly with the research tool: ${args.trim()}. Then summarise with sources.`,
+  },
+  {
     name: 'next',
     summary: 'Summarise where we are and give the next optimal move.',
     category: 'session',
@@ -268,6 +295,8 @@ export const HANDS: Hand[] = [
   { tool: 'web_search', label: 'Web search', effect: 'read', detail: 'live news + encyclopedia results, dated' },
   { tool: 'web_fetch', label: 'Page read', effect: 'read', detail: 'public http(s) pages reduced to text' },
   { tool: 'reminder', label: 'Reminders', effect: 'act', detail: 'durable, fires as an OS notification' },
+  { tool: 'research', label: 'Deep research', effect: 'read', detail: 'three angles, pages read, sources cited' },
+  { tool: 'task', label: 'Task queue', effect: 'act', detail: 'durable, run one at a time' },
   { tool: 'system_info', label: 'System readout', effect: 'read', detail: 'OS, CPU, memory, uptime, identity' },
   { tool: 'power_status', label: 'Power readout', effect: 'read', detail: 'battery presence, charge, charging state' },
   { tool: 'window_list', label: 'Window sweep', effect: 'read', detail: 'titles and owning processes', broker: true },
