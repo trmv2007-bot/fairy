@@ -156,6 +156,9 @@ export function installDemoBridge(): void {
   };
   // Stop support for the preview shell: one turn at a time, cancellable.
   let cancelled = false;
+  // True from send() until the reply lands. Steering is only meaningful then.
+  let turnActive = false;
+  let activeMessageId = '';
   const pendingSteers: string[] = [];
   let activeAbort: AbortController | null = null;
   const stateSubs = new Set<(e: RuntimeStateEvent) => void>();
@@ -313,9 +316,9 @@ export function installDemoBridge(): void {
     },
     chat: {
       steer: async (text: string): Promise<SimpleResult> => {
-        if (!cancelled) return { ok: false, error: 'nothing is running' };
-        // The preview has no tool loop to steer; note it honestly.
-        pendingSteers.push(text);
+        if (!turnActive || cancelled) return { ok: false, error: 'nothing is running' };
+        pendingSteers.push(text.trim().slice(0, 1000));
+        emitStep(activeMessageId, 'steer', text.trim().slice(0, 80));
         return { ok: true };
       },
       cancel: async (): Promise<SimpleResult> => {
@@ -327,6 +330,7 @@ export function installDemoBridge(): void {
       },
       send: async (text: string): Promise<ChatSendResult> => {
         cancelled = false;
+        turnActive = true;
         if (config.cloudProviders.length === 0) {
           return { ok: false, error: 'No route, Master. Authorize a model link first.' };
         }
@@ -334,6 +338,7 @@ export function installDemoBridge(): void {
         messages = [...messages, userMsg];
         persist();
         const messageId = `demo_a_${++seq}`;
+        activeMessageId = messageId;
         emitState('thinking');
         emitStep(messageId, 'route', 'preview link · keyless');
 
@@ -391,6 +396,8 @@ export function installDemoBridge(): void {
             if (!stopNow && built.trim() === '') throw new Error('empty reply from preview link');
             const partialText = built.trim();
             if (stopNow && partialText === '') {
+              turnActive = false;
+              pendingSteers.length = 0;
               emitState('idle');
               return { ok: false, cancelled: true, partial: '', error: 'stopped' };
             }
@@ -401,6 +408,8 @@ export function installDemoBridge(): void {
               conversations.unshift({ id: conversationId, title: built.slice(0, 42), updatedAt: Date.now(), messageCount: messages.length });
             }
             emitStep(messageId, stopNow ? 'stopped' : 'done');
+            turnActive = false;
+            pendingSteers.length = 0;
             emitState('idle');
             return stopNow
               ? { ok: false, cancelled: true, partial: built, error: 'stopped' }
@@ -459,6 +468,8 @@ export function installDemoBridge(): void {
           });
         }
         emitStep(messageId, wasStopped ? 'stopped' : 'done');
+        turnActive = false;
+        pendingSteers.length = 0;
         emitState('idle');
         return wasStopped
           ? { ok: false, cancelled: true, partial: built, error: 'stopped' }

@@ -6,6 +6,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chat } from './Chat.js';
 import { Tasks } from './Tasks.js';
 import { Browser } from './Browser.js';
+import { ProcessStrip } from './ProcessStrip.js';
 import { DeviceReadout, PoolReadout } from './Readouts.js';
 import { SettingsPanel } from '../settings-ui.js';
 import { THEMES, ACCENTS, type ThemeId, type AccentId } from './appearance.js';
@@ -412,6 +413,8 @@ export function Console(props: ConsoleProps): React.ReactElement {
                       <button type="button" className="f-chip" onClick={() => { void sendNow('Summarize where we left off and give me the next optimal move.'); }}>Next move</button>
                       <button type="button" className="f-chip" onClick={() => { setCmd('/'); setPaletteDismissed(false); textareaRef.current?.focus(); }}>/ commands</button>
                     </div>
+
+                    <ProcessStrip steps={chat.steps} steers={chat.steers} running={chat.streaming} />
 
                     {note !== null && (
                       <div className="f-harness-note" role="status">

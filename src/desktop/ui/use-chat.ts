@@ -44,6 +44,8 @@ export interface ChatController {
   steer(text: string): Promise<boolean>;
   /** Live phase log for the current turn, oldest first. */
   steps: StepLine[];
+  /** Steering instructions accepted but not yet delivered to the model. */
+  steers: string[];
   /** Archives the live conversation and starts fresh (nothing durable deleted). */
   clear(): Promise<void>;
   /** Reload the conversation list. */
@@ -67,6 +69,7 @@ export function useChat(): ChatController {
   const [error, setError] = useState<string | null>(null);
   const [tools, setTools] = useState<ToolChip[]>([]);
   const [steps, setSteps] = useState<StepLine[]>([]);
+  const [steers, setSteers] = useState<string[]>([]);
   const stepSeq = useRef(0);
   const [conversations, setConversations] = useState<ConversationWire[]>([]);
   const [activeConversationId, setActiveConversationId] = useState('');
@@ -110,6 +113,7 @@ export function useChat(): ChatController {
     setError(null);
     setTools([]); // one activity log per outgoing turn
     setSteps([]);
+    setSteers([]);
     const localId = 'local_' + Date.now().toString(36);
     setMessages(m => [...m, { id: localId, role: 'user', content: trimmed }]);
     setStreaming(true);
@@ -189,6 +193,7 @@ export function useChat(): ChatController {
       off();
       offTool();
       offStep();
+      setSteers([]);
       setStreaming(false);
       streamingRef.current = false;
     }
@@ -196,6 +201,7 @@ export function useChat(): ChatController {
 
   const stop = useCallback(async () => {
     try { await window.fairy.chat.cancel(); } catch { /* already finished */ }
+    setSteers([]);
   }, []);
 
   const steer = useCallback(async (text: string): Promise<boolean> => {
@@ -203,7 +209,9 @@ export function useChat(): ChatController {
     try {
       const res = await window.fairy.chat.steer(text);
       if (res.ok) {
-        void refreshConversations();
+        // Queue is drained by the main process at the next boundary; the local
+        // list mirrors it so Master can see what is still waiting.
+        setSteers(prev => [...prev, text.trim()]);
         return true;
       }
       return false;
@@ -280,7 +288,7 @@ export function useChat(): ChatController {
   }, []);
 
   return {
-    messages, streaming, error, tools, send, stop, steer, steps, clear,
+    messages, streaming, error, tools, send, stop, steer, steps, steers, clear,
     conversations, activeConversationId,
     refreshConversations, openConversation, searchConversations, deleteConversation,
     voiceOn, voiceSupported, toggleVoice,

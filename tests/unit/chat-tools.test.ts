@@ -158,3 +158,53 @@ describe('ChatService tool loop', () => {
     expect(events.map(e => e.status)).toEqual(['start', 'ok']);
   });
 });
+
+describe('ChatService steering (v1.3)', () => {
+  it('rejects a steer when no turn is running', () => {
+    const { gw } = scriptGateway([{ content: 'idle', model: 'm' }]);
+    const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} });
+    expect(svc.steer('do it differently')).toBe(false);
+  });
+
+  it('delivers a mid-turn steer to the model at the next boundary', async () => {
+    const { gw, calls } = scriptGateway([
+      { content: '', model: 'm', toolCalls: [{ id: 'call_1', name: 'system_info', arguments: '{}' }] },
+      { content: 'Detected. Course corrected.', model: 'm' },
+    ]);
+    const { reg } = fakeRegistry();
+    let steered = false;
+    const steps: string[] = [];
+    const svc = new ChatService(() => gw, null, {
+      onChunk: () => {},
+      onState: () => {},
+      onStep: e => steps.push(e.phase),
+    }, { registry: reg, allowCommandExecution: () => false });
+
+    // Steer while the first round is being answered: the tool executes inside
+    // the turn, so hooking execute() is the only reliable moment.
+    const original = reg.execute.bind(reg);
+    (reg as unknown as { execute: typeof reg.execute }).execute = async (name, args, ctx) => {
+      if (!steered) {
+        steered = true;
+        expect(svc.steer('check the battery instead')).toBe(true);
+      }
+      return original(name, args, ctx);
+    };
+
+    await svc.send('check something');
+    const second = calls[1];
+    const injected = second?.messages.filter(m => m.role === 'user' && m.content.includes('[Master, mid-task steer]'));
+    expect(injected).toHaveLength(1);
+    expect(injected?.[0]?.content).toContain('check the battery instead');
+    expect(steps).toContain('steer');
+    // The steer is part of the transcript, so a reopened conversation keeps it.
+    expect(svc.historySnapshot().some(t => t.role === 'user' && t.content === 'check the battery instead')).toBe(true);
+  });
+
+  it('drops queued steers when the turn is cancelled', async () => {
+    const { gw } = scriptGateway([]);
+    const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} });
+    expect(svc.cancel()).toBe(false);
+    expect(svc.queuedSteers).toEqual([]);
+  });
+});
