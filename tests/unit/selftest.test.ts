@@ -1,0 +1,179 @@
+import { describe, it, expect, vi } from 'vitest';
+import { runSelfChecks, type CheckOutcome, type SelfCheck } from '../../src/system/selftest.js';
+import { deviceChecks, type DeviceCheckDeps } from '../../src/runtime/device-checks.js';
+import { previewChecks, type PreviewCheckDeps } from '../../src/desktop/ui/preview-checks.js';
+
+describe('runSelfChecks', () => {
+  it('records pass, fail and skip in order, timing each check', async () => {
+    let clock = 0;
+    const checks: SelfCheck[] = [
+      { id: 'a', label: 'A', run: () => { clock += 10; return 'fine'; } },
+      { id: 'b', label: 'B', run: () => { clock += 25; throw new Error('broke'); } },
+      { id: 'c', label: 'C', run: () => ({ skip: 'not here' }) },
+    ];
+    const seen: CheckOutcome[] = [];
+    const report = await runSelfChecks(checks, o => seen.push(o), () => clock);
+
+    expect(report.results.map(r => r.status)).toEqual(['pass', 'fail', 'skip']);
+    expect(report.passed).toBe(1);
+    expect(report.failed).toBe(1);
+    expect(report.skipped).toBe(1);
+    expect(report.results[1]?.detail).toBe('broke');
+    expect(report.results[2]?.detail).toBe('not here');
+    expect(report.results[0]?.durationMs).toBe(10);
+    expect(seen).toHaveLength(3);
+    expect(report.totalMs).toBe(35);
+    expect(report.at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  it('keeps going after a failure and truncates long details', async () => {
+    const report = await runSelfChecks([
+      { id: 'one', label: 'One', run: () => { throw new Error('x'.repeat(400)); } },
+      { id: 'two', label: 'Two', run: () => 'still ran' },
+    ]);
+    expect(report.results).toHaveLength(2);
+    expect(report.results[1]?.status).toBe('pass');
+    expect(report.results[0]?.detail.length).toBeLessThanOrEqual(240);
+    expect(report.results[0]?.detail.endsWith('…')).toBe(true);
+  });
+
+  it('treats an empty detail as ok', async () => {
+    const report = await runSelfChecks([{ id: 'e', label: 'E', run: () => '   ' }]);
+    expect(report.results[0]?.detail).toBe('ok');
+  });
+});
+
+function deviceDeps(overrides: Partial<DeviceCheckDeps> = {}): DeviceCheckDeps {
+  const store: { id: number; title: string }[] = [];
+  return {
+    fileProbe: async () => 'write → read → delete',
+    tasks: {
+      add: (title) => { const t = { id: store.length + 1, title }; store.push(t); return t; },
+      list: () => [...store],
+      remove: (id) => { const i = store.findIndex(t => t.id === id); if (i < 0) return false; store.splice(i, 1); return true; },
+    },
+    reminders: {
+      add: () => ({ id: 7 }),
+      cancel: (id) => id === 7,
+    },
+    registry: {
+      specs: () => [{}, {}],
+      declarations: () => [{}, {}],
+      execute: async () => ({ ok: false, summary: 'refused' }),
+    },
+    search: async () => 'x'.repeat(120),
+    page: async () => 'y'.repeat(120),
+    assertPublic: () => { throw new Error('not on the public internet'); },
+    providerKeys: 1,
+    ...overrides,
+  };
+}
+
+describe('deviceChecks', () => {
+  it('passes every check when the subsystems behave', async () => {
+    const report = await runSelfChecks(deviceChecks(deviceDeps()));
+    expect(report.failed, JSON.stringify(report.results)).toBe(0);
+    expect(report.passed).toBe(9);
+    expect(report.skipped).toBe(0);
+  });
+
+  it('cleans up the probe task and reminder it created', async () => {
+    const deps = deviceDeps();
+    let cancelled: number | null = null;
+    const reminders = { add: () => ({ id: 42 }), cancel: (id: number) => { cancelled = id; return true; } };
+    const report = await runSelfChecks(deviceChecks({ ...deps, reminders }));
+    expect(report.results.find(r => r.id === 'storage.reminders')?.status).toBe('pass');
+    expect(cancelled).toBe(42);
+    expect(deps.tasks?.list()).toEqual([]);
+  });
+
+  it('skips unavailable subsystems with the reason instead of passing them', async () => {
+    const report = await runSelfChecks(deviceChecks(deviceDeps({
+      fileProbe: null, tasks: null, reminders: null, registry: null, providerKeys: 0,
+    })));
+    const byId = Object.fromEntries(report.results.map(r => [r.id, r]));
+    expect(byId['files']?.status).toBe('skip');
+    expect(byId['storage.tasks']?.status).toBe('skip');
+    expect(byId['storage.reminders']?.status).toBe('skip');
+    expect(byId['tools']?.status).toBe('skip');
+    expect(byId['route']?.status).toBe('skip');
+    expect(byId['route']?.detail).toContain('Providers');
+    // Web checks do not depend on the database and still run.
+    expect(byId['web.search']?.status).toBe('pass');
+  });
+
+  it('fails the command gate if command_run executes with the toggle off', async () => {
+    const deps = deviceDeps({
+      registry: {
+        specs: () => [{}], declarations: () => [{}],
+        execute: async () => ({ ok: true, summary: 'ran anyway' }),
+      },
+    });
+    const report = await runSelfChecks(deviceChecks(deps));
+    expect(report.results.find(r => r.id === 'gate')?.status).toBe('fail');
+  });
+
+  it('fails the URL guard if loopback is accepted', async () => {
+    const report = await runSelfChecks(deviceChecks(deviceDeps({ assertPublic: () => {} })));
+    expect(report.results.find(r => r.id === 'web.guard')?.status).toBe('fail');
+  });
+
+  it('fails web checks when the index or page returns nothing', async () => {
+    const report = await runSelfChecks(deviceChecks(deviceDeps({
+      search: async () => 'tiny', page: async () => { throw new Error('HTTP 404'); },
+    })));
+    expect(report.results.find(r => r.id === 'web.search')?.status).toBe('fail');
+    const page = report.results.find(r => r.id === 'web.page');
+    expect(page?.status).toBe('fail');
+    expect(page?.detail).toContain('404');
+  });
+});
+
+function previewDeps(overrides: Partial<PreviewCheckDeps> = {}): PreviewCheckDeps {
+  let store: { id: number; title: string }[] = [];
+  let nextId = 1;
+  return {
+    health: async () => ({ ok: true, mode: 'live', model: 'openai', multiStep: true }),
+    search: async () => ({ ok: true, result: 'z'.repeat(140) }),
+    browse: async (url) => {
+      if (url.includes('127.0.0.1')) return { ok: false, error: 'destination is not on the public internet' };
+      return { ok: true, page: { title: 'Zenless Zone Zero', text: 'w'.repeat(200) } };
+    },
+    tasks: {
+      add: async (title) => { const t = { id: nextId++, title }; store.push(t); return { ok: true, id: t.id }; },
+      list: async () => ({ ok: true, tasks: store.map(t => ({ ...t })) }),
+      remove: async (id) => { const before = store.length; store = store.filter(t => t.id !== id); return { ok: store.length < before }; },
+    },
+    ...overrides,
+  };
+}
+
+describe('previewChecks', () => {
+  it('passes all five preview checks and leaves the queue as it found it', async () => {
+    const deps = previewDeps();
+    const report = await runSelfChecks(previewChecks(deps));
+    expect(report.failed, JSON.stringify(report.results)).toBe(0);
+    expect(report.passed).toBe(5);
+    expect((await deps.tasks.list()).tasks).toEqual([]);
+    const link = report.results.find(r => r.id === 'link');
+    expect(link?.detail).toContain('multi-step');
+  });
+
+  it('fails the guard check when loopback is allowed through', async () => {
+    const report = await runSelfChecks(previewChecks(previewDeps({
+      browse: async () => ({ ok: true, page: { title: 'local', text: 'w'.repeat(200) } }),
+    })));
+    expect(report.results.find(r => r.id === 'web.guard')?.status).toBe('fail');
+  });
+
+  it('fails honestly when the bridge is offline or search errors', async () => {
+    const report = await runSelfChecks(previewChecks(previewDeps({
+      health: async () => ({ ok: false, mode: 'offline' }),
+      search: async () => ({ ok: false, error: 'limit reached' }),
+    })));
+    expect(report.results.find(r => r.id === 'link')?.status).toBe('fail');
+    const search = report.results.find(r => r.id === 'web.search');
+    expect(search?.status).toBe('fail');
+    expect(search?.detail).toBe('limit reached');
+  });
+});

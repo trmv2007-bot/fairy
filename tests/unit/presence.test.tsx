@@ -89,5 +89,22 @@ describe('v0.7 presence shell', () => {
     expect(html).toContain('aria-label="Command bar"');
     expect(html).toContain('Chat');
     expect(html).toContain('Providers');
+    expect(html).toContain('Tests');
+  });
+
+  it('testing zone renders with a run control and an honest empty state', () => {
+    const html = renderToStaticMarkup(
+      <Console
+        section="tests" onSection={() => {}} onClose={() => {}} state="idle" config={config}
+        brokerOnline chat={controller()} hasProvider onOpenProviders={() => {}} saving={false}
+        notice={null} onSaveProvider={() => {}} onDeleteProvider={() => {}} onTogglePoolMember={() => {}}
+        onToggleCommandExecution={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
+        theme="dark" accent="fairy" onTheme={() => {}} onAccent={() => {}}
+      />,
+    );
+    expect(html).toContain('Testing zone');
+    expect(html).toContain('Run checks');
+    expect(html).toContain('Nothing tested yet');
+    expect(html).toContain('Real checks, not a demo');
   });
 });

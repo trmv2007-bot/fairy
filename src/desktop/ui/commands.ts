@@ -29,7 +29,8 @@ export type LocalAction =
   | 'memory'
   | 'forget'
   | 'browse'
-  | 'tasks';
+  | 'tasks'
+  | 'tests';
 
 export interface CommandSpec {
   /** Typed after the slash. */
@@ -258,6 +259,13 @@ export const COMMANDS: CommandSpec[] = [
     local: 'tasks',
   },
   {
+    name: 'test',
+    summary: "Testing zone: run real self-checks on Fairy's hands",
+    category: 'session',
+    effect: 'local',
+    local: 'tests',
+  },
+  {
     name: 'research',
     args: 'fusion energy startups',
     summary: 'Deep research: three angles, pages read, sources cited',
@@ -372,5 +380,6 @@ export function categoryLabel(category: CommandCategory): string {
 export function sectionFor(action: LocalAction): ConsoleSection | null {
   if (action === 'status') return 'status';
   if (action === 'providers') return 'providers';
+  if (action === 'tests') return 'tests';
   return null;
 }

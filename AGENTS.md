@@ -123,3 +123,9 @@ Working notes: decisions, traps, and what is verified.
   Never end `/api/chat` with only `{error}` — an empty turn reads as being
   ignored. The preview bridge also stays on the live link after a drop instead
   of silently switching to simulation.
+- v1.5.0: the testing zone is checks against real dependencies, never demo
+  data. A subsystem that is unavailable returns `{ skip }` with the reason —
+  never a pass. Probes (task, reminder, file) clean up after themselves, and the
+  command-gate check calls `registry.execute('command_run', …, false)` rather
+  than reading the setting, so it proves enforcement. The preview runs its own
+  five checks over the dev bridge and labels them `scope: preview`.

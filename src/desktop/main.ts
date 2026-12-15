@@ -11,6 +11,7 @@ import { execFile } from 'node:child_process';
 import { connect as netConnect } from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import * as os from 'node:os';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { SettingsStore } from '../storage/settings.js';
 import { openDatabase } from '../storage/database.js';
 import { EventJournalImpl } from '../storage/journal.js';
@@ -29,7 +30,9 @@ import { ChatCancelledError, ChatService, type ToolActivityEvent, type TurnStep 
 import { BrokerClient, BrokerClientError } from '../native/broker-client.js';
 import { ToolRegistry, buildSystemSnapshot, type SystemDeps, type SystemSnapshot } from '../system/tools.js';
 import { lookupNetworkLocation, resetLocationCache } from '../system/location.js';
-import { searchWeb, fetchPage, browsePage } from '../system/web.js';
+import { searchWeb, fetchPage, browsePage, assertPublicUrl } from '../system/web.js';
+import { runSelfChecks } from '../system/selftest.js';
+import { deviceChecks } from '../runtime/device-checks.js';
 import { runDoctor, formatReport } from './doctor.js';
 import type { BrokerStateEvent, ChatChunkEvent, PersistedConfigWire, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
 
@@ -807,6 +810,47 @@ ipcMain.handle('browse:open', async (_event, raw: unknown) => {
     return { ok: true, page };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+// ── Testing zone (v1.5) ─────────────────────────────────────────────────────
+// Real checks against the same stores, registry and internet the assistant
+// uses. Probes clean up after themselves; unavailable subsystems skip.
+ipcMain.handle('tests:run', async () => {
+  const registry = toolRegistry;
+  const cfg = settingsStore.load();
+  const providerKeys = cfg.cloudProviders.filter(p => vault.resolve(p.authHandle) !== undefined).length;
+  const checks = deviceChecks({
+    fileProbe: async () => {
+      const probe = path.join(app.getPath('userData'), `fairy-selftest-${process.pid}.tmp`);
+      const payload = `fairy probe ${Date.now()}`;
+      await writeFile(probe, payload, 'utf8');
+      try {
+        const back = await readFile(probe, 'utf8');
+        if (back !== payload) throw new Error('the file read back did not match what was written');
+      } finally {
+        await rm(probe, { force: true });
+      }
+      return 'write → read → delete in the app data directory';
+    },
+    tasks: taskStore,
+    reminders: reminderStore,
+    registry,
+    search: (q) => searchWeb(q, globalThis.fetch),
+    page: (url) => fetchPage(url, globalThis.fetch),
+    assertPublic: (url) => { assertPublicUrl(url); },
+    providerKeys,
+  });
+  try {
+    const report = await runSelfChecks(checks);
+    return { ok: true, scope: 'device' as const, ...report };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      scope: 'device' as const,
+      results: [], passed: 0, failed: 0, skipped: 0, totalMs: 0, at: new Date().toISOString(),
+    };
   }
 });
 

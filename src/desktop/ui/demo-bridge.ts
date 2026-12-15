@@ -17,6 +17,7 @@ import type {
   RuntimeStateEvent,
   SaveProviderPayload,
   SettingsResult,
+  SelfTestResult,
   SimpleResult,
   SystemSnapshot,
   TasksResult,
@@ -24,6 +25,7 @@ import type {
 } from '../bridge.js';
 import { readBrowserSpecs, resolveLocation, refineLocation } from './environment.js';
 import { loadTranscript, memoryDigest, saveTranscript } from './preview-memory.js';
+import { runPreviewChecks } from './preview-checks.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -590,6 +592,50 @@ export function installDemoBridge(): void {
           return data;
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : 'browse failed' };
+        }
+      },
+    },
+    tests: {
+      // Real checks against the dev bridge — the same endpoints the assistant
+      // uses. Labelled as preview scope so nobody mistakes them for device tests.
+      run: async (): Promise<SelfTestResult> => {
+        const json = async <T,>(path: string): Promise<T> => (await fetch(path)).json() as Promise<T>;
+        try {
+          const report = await runPreviewChecks({
+            health: () => json<{ ok?: boolean; mode?: string; model?: string; multiStep?: boolean }>('/api/health'),
+            search: (q) => json<{ ok?: boolean; result?: string; error?: string }>(`/api/search?q=${encodeURIComponent(q)}`),
+            browse: (url) => json<{ ok?: boolean; error?: string; page?: { title?: string; text?: string } }>(
+              `/api/browse?url=${encodeURIComponent(url)}`,
+            ),
+            tasks: {
+              add: async (title, detail) => {
+                const clean = title.trim();
+                if (clean === '') return { ok: false, error: 'a title is required' };
+                const id = (tasks.at(-1)?.id ?? 0) + 1;
+                tasks.push({
+                  id, title: clean.slice(0, 200), detail: detail.slice(0, 2000),
+                  status: 'queued', result: null, error: null, updatedAt: Date.now(),
+                });
+                saveTasks();
+                return { ok: true, id };
+              },
+              list: async () => ({ ok: true, tasks: tasks.map(t => ({ id: t.id, title: t.title })) }),
+              remove: async (id) => {
+                const before = tasks.length;
+                tasks = tasks.filter(t => t.id !== id);
+                saveTasks();
+                return { ok: tasks.length < before };
+              },
+            },
+          });
+          return { ok: true, scope: 'preview', ...report };
+        } catch (err) {
+          return {
+            ok: false,
+            scope: 'preview',
+            error: err instanceof Error ? err.message : 'checks could not run',
+            results: [], passed: 0, failed: 0, skipped: 0, totalMs: 0, at: new Date().toISOString(),
+          };
         }
       },
     },

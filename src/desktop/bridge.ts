@@ -174,6 +174,27 @@ export interface BrowseResult {
   page?: BrowsedPageWire;
 }
 
+export interface SelfTestOutcomeWire {
+  id: string;
+  label: string;
+  status: 'pass' | 'fail' | 'skip';
+  durationMs: number;
+  detail: string;
+}
+
+export interface SelfTestResult {
+  ok: boolean;
+  error?: string;
+  /** Which shell ran the checks: the packaged device or the dev preview. */
+  scope?: 'device' | 'preview';
+  results: SelfTestOutcomeWire[];
+  passed: number;
+  failed: number;
+  skipped: number;
+  totalMs: number;
+  at: string;
+}
+
 export interface SimpleResult {
   ok: boolean;
   error?: string;
@@ -239,6 +260,10 @@ export interface FairyBridge {
   browse: {
     /** Fetch a page through Fairy's reader (text + links, URL-guarded). */
     open(url: string): Promise<BrowseResult>;
+  };
+  tests: {
+    /** Run the testing zone's real checks and return pass/fail with timings. */
+    run(): Promise<SelfTestResult>;
   };
   system: {
     /** Real device readout for the Status HUD — measured in the main process. */

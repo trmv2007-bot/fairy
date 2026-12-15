@@ -63,6 +63,9 @@ const bridge: FairyBridge = {
   browse: {
     open: (url: string) => ipcRenderer.invoke('browse:open', url),
   },
+  tests: {
+    run: () => ipcRenderer.invoke('tests:run'),
+  },
   system: {
     snapshot: () => ipcRenderer.invoke('system:snapshot'),
     refineLocation: () => ipcRenderer.invoke('system:refineLocation'),

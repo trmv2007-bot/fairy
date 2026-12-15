@@ -3,6 +3,27 @@
 All notable changes to Fairy. Format loosely follows Keep a Changelog;
 version numbers are milestone tags, not semver promises.
 
+## [1.5.0] — Testing zone — 2026-12-15
+
+### Added
+- `src/system/selftest.ts`: pure check runner. Every check is timed, isolated by
+  try/catch, and returns pass with a short detail, fail with the error, or
+  skip with the reason. One failure never stops the rest.
+- `src/runtime/device-checks.ts`: nine checks for the packaged app — file
+  write/read/delete probe in the app data directory, task store round-trip,
+  reminder store round-trip, tool registry declarations, the command gate
+  (actually calls `command_run` with the toggle off and expects refusal), live
+  web search, live page read, the public-URL guard, and the model route.
+  Unavailable subsystems skip honestly; probes clean up after themselves.
+- `tests:run` IPC + preload bridge + `SelfTestResult` wire type.
+- `/api/tests` client-side preview checks (`src/desktop/ui/preview-checks.ts`):
+  bridge health, live search, page read, loopback refusal, browser task queue
+  round-trip — labelled `scope: preview`.
+- `Tests` tab (rail code 04) with Run checks, summary counts, total time,
+  per-check timing and detail; `/test` opens the tab and starts a run.
+- 13 new tests (runner semantics, device checks incl. gate/guard failures and
+  cleanup, preview checks, console render of the tab).
+
 ## [1.3.2] — Her reply is always visible — 2026-12-13
 
 ### Fixed

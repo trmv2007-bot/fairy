@@ -6,6 +6,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chat } from './Chat.js';
 import { Tasks } from './Tasks.js';
 import { Browser } from './Browser.js';
+import { Tests } from './Tests.js';
 import { ProcessStrip } from './ProcessStrip.js';
 import { DeviceReadout, PoolReadout } from './Readouts.js';
 import { SettingsPanel } from '../settings-ui.js';
@@ -49,8 +50,9 @@ const TABS: { id: ConsoleSection; label: string; code: string; hint: string }[] 
   { id: 'chat', label: 'Chat', code: '01', hint: 'transmission' },
   { id: 'tasks', label: 'Tasks', code: '02', hint: 'queue' },
   { id: 'browser', label: 'Browser', code: '03', hint: 'reader' },
-  { id: 'status', label: 'Status', code: '04', hint: 'telemetry' },
-  { id: 'providers', label: 'Providers', code: '05', hint: 'routes' },
+  { id: 'tests', label: 'Tests', code: '04', hint: 'self-check' },
+  { id: 'status', label: 'Status', code: '05', hint: 'telemetry' },
+  { id: 'providers', label: 'Providers', code: '06', hint: 'routes' },
 ];
 
 const rowStyle: React.CSSProperties = { marginBottom: 6 };
@@ -76,6 +78,7 @@ export function Console(props: ConsoleProps): React.ReactElement {
   } = props;
   const [cmd, setCmd] = useState('');
   const [browserUrl, setBrowserUrl] = useState('');
+  const [testsRun, setTestsRun] = useState(0);
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
   const [note, setNote] = useState<{ title: string; lines: string[] } | null>(null);
@@ -113,6 +116,11 @@ export function Console(props: ConsoleProps): React.ReactElement {
         const target = args.trim();
         onSection('browser');
         if (target !== '') setBrowserUrl(/^https?:\/\//i.test(target) ? target : `https://${target}`);
+        return;
+      }
+      case 'tests': {
+        onSection('tests');
+        setTestsRun(n => n + 1);
         return;
       }
       case 'status':
@@ -508,6 +516,12 @@ export function Console(props: ConsoleProps): React.ReactElement {
           {section === 'browser' && (
             <div className="f-page-scroll">
               <Browser seedUrl={browserUrl} onSeedConsumed={() => setBrowserUrl('')} />
+            </div>
+          )}
+
+          {section === 'tests' && (
+            <div className="f-page-scroll">
+              <Tests runSignal={testsRun} />
             </div>
           )}
 
