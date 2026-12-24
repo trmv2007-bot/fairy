@@ -106,6 +106,46 @@ describe('allowCommandExecution (command_run gate)', () => {
   });
 });
 
+describe('allowPointerControl (pointer gate, v1.6)', () => {
+  it('defaults off, only activates on an explicit true, and stays independent of the command gate', () => {
+    expect(loadConfig({}).allowPointerControl).toBeUndefined();
+    expect(loadConfig({ allowPointerControl: true }).allowPointerControl).toBe(true);
+    expect(loadConfig({ allowPointerControl: false }).allowPointerControl).toBeUndefined();
+    expect(loadConfig({ allowPointerControl: 'yes' }).allowPointerControl).toBeUndefined();
+    expect(loadConfig({ allowPointerControl: 1 }).allowPointerControl).toBeUndefined();
+    expect(loadConfig({ allowCommandExecution: true }).allowPointerControl).toBeUndefined();
+    const both = loadConfig({ allowCommandExecution: true, allowPointerControl: true });
+    expect(both.allowCommandExecution).toBe(true);
+    expect(both.allowPointerControl).toBe(true);
+  });
+
+  it('round-trips through persistence (off -> on -> off)', async () => {
+    const { SettingsStore } = await import('../../src/storage/settings.js');
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const dir = mkdtempSync(path.join(tmpdir(), 'fairy-cfg-ptr-'));
+    const file = path.join(dir, 'cfg.json');
+    try {
+      const store = new SettingsStore(file);
+      expect(store.load().allowPointerControl).toBeUndefined();
+      const on = store.load();
+      on.allowPointerControl = true;
+      store.save(on);
+      expect(store.load().allowPointerControl).toBe(true);
+      expect(store.load().allowCommandExecution).toBeUndefined();
+      const off = store.load();
+      delete off.allowPointerControl;
+      store.save(off);
+      expect(store.load().allowPointerControl).toBeUndefined();
+      writeFileSync(file, JSON.stringify({ allowPointerControl: true }));
+      expect(store.load().allowPointerControl).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('sanitizeConfigForPersist', () => {
   it('recursively strips secret-shaped fields at any depth', () => {
     const dirty = {

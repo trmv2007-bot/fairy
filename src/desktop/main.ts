@@ -3,7 +3,7 @@
 // exposes exactly the typed surface in bridge.ts — nothing else.
 // v0.2: Fairy's hands — the tool registry, real-device Status HUD snapshot, and
 // the chat tool-execution loop are wired here.
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, screen, shell, powerMonitor, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, screen, shell, powerMonitor, systemPreferences, Tray } from 'electron';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +34,11 @@ import { searchWeb, fetchPage, browsePage, assertPublicUrl } from '../system/web
 import { runSelfChecks } from '../system/selftest.js';
 import { deviceChecks } from '../runtime/device-checks.js';
 import { runDoctor, formatReport } from './doctor.js';
-import type { BrokerStateEvent, ChatChunkEvent, PersistedConfigWire, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
+import type { BrokerStateEvent, ChatChunkEvent, PersistedConfigWire, PointerEffectEvent, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
+import type { PointerDisplay } from '../system/pointer.js';
+import { PointerOverlay, type OverlaySurface } from './pointer/overlay.js';
+import { PointerService } from './pointer/service.js';
+import { createPointerInjector, nodeProcessRunner } from './pointer/backend.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -277,6 +281,151 @@ try {
   console.error('[fairy] journal unavailable (chat still works):', err);
 }
 
+// ── Desktop pointer (v1.6) ─────────────────────────────────────────────────
+// The visible cursor: an 80×80 transparent, frameless, non-focusable,
+// click-through window that glides to the target, pulses on click and hides.
+// Created lazily the first time Fairy reaches for the mouse. The real OS event
+// comes from the native helper (desktop/pointer/backend); if the overlay cannot
+// be shown, the service refuses BEFORE anything is injected — Master sees every
+// action before it lands.
+const POINTER_OVERLAY_SIZE = 80;
+const POINTER_HOTSPOT = { x: 26, y: 26 };
+let pointerOverlayWindow: BrowserWindow | null = null;
+let pointerOverlayLoading: Promise<BrowserWindow> | null = null;
+
+function getPointerOverlayWindow(): Promise<BrowserWindow> {
+  if (pointerOverlayWindow !== null && !pointerOverlayWindow.isDestroyed()) {
+    return Promise.resolve(pointerOverlayWindow);
+  }
+  if (pointerOverlayLoading !== null) return pointerOverlayLoading;
+  const loading = new Promise<BrowserWindow>((resolve, reject) => {
+    const win = new BrowserWindow({
+      width: POINTER_OVERLAY_SIZE,
+      height: POINTER_OVERLAY_SIZE,
+      frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      focusable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      hasShadow: false,
+      show: false,
+      title: 'Fairy cursor',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        preload: path.join(__dirname, 'preload.cjs'),
+        backgroundThrottling: false,
+      },
+    });
+    // Click-through on every platform: the overlay must never intercept the
+    // click it is illustrating — the native helper delivers that click.
+    win.setIgnoreMouseEvents(true);
+    win.setAlwaysOnTop(true, 'screen-saver');
+    if (process.platform === 'darwin') win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event) => { event.preventDefault(); });
+    let settled = false;
+    win.webContents.once('did-finish-load', () => {
+      if (settled) return;
+      settled = true;
+      pointerOverlayWindow = win;
+      pointerOverlayLoading = null;
+      resolve(win);
+    });
+    win.webContents.once('did-fail-load', (_event, code, description) => {
+      if (settled) return;
+      settled = true;
+      pointerOverlayLoading = null;
+      if (!win.isDestroyed()) win.destroy();
+      reject(new Error(`cursor overlay failed to load (${code} ${description})`));
+    });
+    win.on('closed', () => {
+      if (pointerOverlayWindow === win) pointerOverlayWindow = null;
+    });
+    const devUrl = process.env.FAIRY_DEV_URL;
+    if (devUrl) {
+      void win.loadURL(devUrl + (devUrl.includes('?') ? '&' : '?') + 'view=cursor');
+    } else {
+      void win.loadFile(path.join(__dirname, '../ui/index.html'), { search: 'view=cursor' });
+    }
+  });
+  pointerOverlayLoading = loading;
+  return loading;
+}
+
+const pointerOverlaySurface: OverlaySurface = {
+  async setOrigin(x, y) {
+    const win = await getPointerOverlayWindow();
+    if (win.isDestroyed()) throw new Error('cursor overlay window is gone');
+    win.setPosition(Math.round(x), Math.round(y), false);
+  },
+  async show() {
+    const win = await getPointerOverlayWindow();
+    if (win.isDestroyed()) throw new Error('cursor overlay window is gone');
+    win.setIgnoreMouseEvents(true);
+    win.showInactive();
+  },
+  hide() {
+    if (pointerOverlayWindow !== null && !pointerOverlayWindow.isDestroyed()) pointerOverlayWindow.hide();
+  },
+  pulse(button) {
+    if (pointerOverlayWindow !== null && !pointerOverlayWindow.isDestroyed()) {
+      pointerOverlayWindow.webContents.send('pointer:fx', { type: 'pulse', button } satisfies PointerEffectEvent);
+    }
+  },
+};
+
+const pointerOverlay = new PointerOverlay(pointerOverlaySurface, {
+  size: POINTER_OVERLAY_SIZE,
+  hotspot: POINTER_HOTSPOT,
+});
+
+const pointerService = new PointerService({
+  host: {
+    displays: (): PointerDisplay[] => {
+      const primaryId = screen.getPrimaryDisplay().id;
+      return screen.getAllDisplays().map((d, i) => ({
+        id: String(d.id),
+        label: d.label !== '' ? d.label : `Display ${i + 1}`,
+        bounds: { x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height },
+        scaleFactor: d.scaleFactor,
+        primary: d.id === primaryId,
+      }));
+    },
+    cursor: () => {
+      try {
+        const p = screen.getCursorScreenPoint();
+        return { x: p.x, y: p.y };
+      } catch {
+        return null;
+      }
+    },
+    // Overlay and model speak screen DIPs. Windows' SetCursorPos and X11's XTest
+    // take physical pixels, so convert there; macOS CGEvent takes the same global
+    // display point space Electron reports as DIPs.
+    toBackendPoint: (point) => {
+      if (process.platform === 'darwin') return { x: point.x, y: point.y };
+      const phys = screen.dipToScreenPoint(point);
+      return { x: phys.x, y: phys.y };
+    },
+  },
+  injector: createPointerInjector({
+    platform: process.platform,
+    env: process.env,
+    cacheDir: path.join(app.getPath('userData'), 'pointer-helper'),
+    run: nodeProcessRunner,
+  }),
+  overlay: pointerOverlay,
+  journal,
+});
+
 // ── Fairy's hands: real device dependencies for the tool registry ──────────
 // Electron surfaces (shell/powerMonitor/screen) plus plain Node transports; the
 // broker is preferred for Windows-specific data and degrades honestly when offline.
@@ -394,6 +543,11 @@ const systemDeps: SystemDeps = {
     pending: () => (reminderStore ? reminderStore.pending() : []),
     cancel: id => (reminderStore ? reminderStore.cancel(id) : false),
   },
+  pointer: {
+    info: () => pointerService.info(),
+    move: (x, y) => pointerService.move(x, y),
+    click: (x, y, button, count) => pointerService.click(x, y, button, count),
+  },
 };
 const toolRegistry = new ToolRegistry(systemDeps);
 
@@ -442,6 +596,7 @@ const chatService = new ChatService(
   {
     registry: toolRegistry,
     allowCommandExecution: () => settingsStore.load().allowCommandExecution === true,
+    allowPointerControl: () => settingsStore.load().allowPointerControl === true,
   },
   transcripts,
 );
@@ -522,6 +677,7 @@ function toWire(cfg: ReturnType<typeof loadConfig>): PersistedConfigWire {
     ...(pool.length > 0 ? { activeProviderIds: pool } : {}),
     ...(cfg.agreementAcceptedAt !== undefined ? { agreementAcceptedAt: cfg.agreementAcceptedAt } : {}),
     ...(cfg.allowCommandExecution === true ? { allowCommandExecution: true } : {}),
+    ...(cfg.allowPointerControl === true ? { allowPointerControl: true } : {}),
     ...(cfg.floatingOrb === true ? { floatingOrb: true } : {}),
     allowLocalModels: cfg.allowLocalModels,
   };
@@ -575,6 +731,40 @@ ipcMain.handle('settings:setCommandExecution', (_event, raw: unknown): SettingsR
     return { ok: true, config: toWire(settingsStore.load()) };
   } catch (err) {
     return { ok: false, error: `command-execution toggle failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+});
+
+// Desktop pointer gate (v1.6): a second, separate arm switch for REAL mouse
+// input. Off by default; every flip is journalled. Disarming hides the cursor
+// overlay immediately. Arming on macOS asks for Accessibility permission (TCC)
+// because CGEventPost is refused without it; the probe still reports honestly
+// if Master declines.
+ipcMain.handle('settings:setPointerControl', (_event, raw: unknown): SettingsResult => {
+  if (raw !== true && raw !== false) {
+    return { ok: false, error: 'invalid payload (expected boolean)' };
+  }
+  try {
+    const cfg = settingsStore.load();
+    if (raw) cfg.allowPointerControl = true;
+    else delete cfg.allowPointerControl;
+    settingsStore.save(cfg);
+    if (!raw) pointerService.hide();
+    let permissionPrompted = false;
+    if (raw && process.platform === 'darwin') {
+      try {
+        permissionPrompted = systemPreferences.isTrustedAccessibilityClient(true);
+      } catch {
+        // best-effort prompt; the backend probe reports the real state
+      }
+    }
+    journal?.append({
+      type: 'settings.pointer-control',
+      payload: { enabled: raw, ...(process.platform === 'darwin' ? { accessibilityTrusted: permissionPrompted } : {}) },
+      acknowledged: true,
+    });
+    return { ok: true, config: toWire(settingsStore.load()) };
+  } catch (err) {
+    return { ok: false, error: `pointer-control toggle failed: ${err instanceof Error ? err.message : String(err)}` };
   }
 });
 
@@ -836,6 +1026,7 @@ ipcMain.handle('tests:run', async () => {
     tasks: taskStore,
     reminders: reminderStore,
     registry,
+    pointer: { probe: () => pointerService.probe() },
     search: (q) => searchWeb(q, globalThis.fetch),
     page: (url) => fetchPage(url, globalThis.fetch),
     assertPublic: (url) => { assertPublicUrl(url); },
@@ -1093,5 +1284,9 @@ if (!gotLock) {
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   app.on('before-quit', () => { quitting = true; });
-  app.on('will-quit', () => { globalShortcut.unregisterAll(); });
+  app.on('will-quit', () => {
+    globalShortcut.unregisterAll();
+    pointerOverlay.hideNow();
+    if (pointerOverlayWindow !== null && !pointerOverlayWindow.isDestroyed()) pointerOverlayWindow.destroy();
+  });
 }

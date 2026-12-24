@@ -311,10 +311,21 @@ export function installDemoBridge(): void {
         config = { ...config, allowCommandExecution: enabled };
         return { ok: true, config: cloneConfig() };
       },
+      // Honest refusal: the browser preview has no OS access, so arming a real
+      // mouse gate here would be theatre. The checkbox stays off.
+      setPointerControl: async (_enabled: boolean): Promise<SettingsResult> => ({
+        ok: false,
+        error: 'Desktop pointer control needs the packaged Electron app; this browser preview has no OS access.',
+        config: cloneConfig(),
+      }),
       setFloatingOrb: async (enabled: boolean): Promise<SettingsResult> => {
         config = { ...config, floatingOrb: enabled };
         return { ok: true, config: cloneConfig() };
       },
+    },
+    pointer: {
+      // The cursor overlay window exists only in Electron; nothing to subscribe to here.
+      onEffect: () => () => {},
     },
     chat: {
       steer: async (text: string): Promise<SimpleResult> => {

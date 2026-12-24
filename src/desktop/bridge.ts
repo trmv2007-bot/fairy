@@ -3,8 +3,15 @@
 // The renderer has NO Node access: everything it can do is listed here.
 import type { ToolActivityEvent, TurnStep } from './chat.js';
 import type { SystemSnapshot } from '../system/tools.js';
+import type { PointerButton } from '../system/pointer.js';
 
 export type { ToolActivityEvent, TurnStep, SystemSnapshot };
+
+/** Overlay-only effect messages (v1.6): the cursor window plays one click pulse. */
+export interface PointerEffectEvent {
+  type: 'pulse';
+  button: PointerButton;
+}
 
 export interface ProviderWire {
   endpointId: string;
@@ -30,6 +37,8 @@ export interface PersistedConfigWire {
   agreementAcceptedAt?: string;
   /** Master's opt-in for the command_run tool; absent = off. */
   allowCommandExecution?: boolean;
+  /** Master's opt-in for the pointer tool (v1.6); absent = off. */
+  allowPointerControl?: boolean;
   /** Floating orb widget enabled; absent = off. */
   floatingOrb?: boolean;
 }
@@ -215,8 +224,14 @@ export interface FairyBridge {
     acceptAgreement(): Promise<SettingsResult>;
     /** Arms or disarms the command_run tool (journaled both ways). */
     setCommandExecution(enabled: boolean): Promise<SettingsResult>;
+    /** Arms or disarms the desktop pointer tool (journaled both ways). */
+    setPointerControl(enabled: boolean): Promise<SettingsResult>;
     /** Shows or dismisses the floating orb widget (journaled). */
     setFloatingOrb(enabled: boolean): Promise<SettingsResult>;
+  };
+  /** Overlay-only (the `?view=cursor` window): click-pulse effects. */
+  pointer: {
+    onEffect(cb: (e: PointerEffectEvent) => void): () => void;
   };
   chat: {
     /** Send one user turn; resolves with the final assistant message. Deltas arrive via onChunk. */

@@ -3,6 +3,58 @@
 All notable changes to Fairy. Format loosely follows Keep a Changelog;
 version numbers are milestone tags, not semver promises.
 
+## [1.6.0] — The visible cursor (desktop pointer control) — 2026-12-24
+
+### Added
+- **OS-level pointer control** behind its own arm switch: `allowPointerControl`
+  (off by default, independent of `allowCommandExecution`), toggled in Status →
+  "Desktop pointer control" and journalled as `settings.pointer-control`.
+  On macOS, arming asks for Accessibility (TCC) permission once.
+- `screen_info` (read) — displays in screen DIPs (origin at the primary
+  display's top-left, negative on monitors left/above), current cursor, and
+  honest pointer-backend availability. The registry now exposes 15 tools.
+- `pointer` (act, gated) — `move` and `click` (left/right/middle, 1–3 clicks).
+  Coordinates are clamped to the nearest real display; unknown arguments are
+  rejected, never ignored.
+- **The visible Fairy cursor** (`?view=cursor`): an 80×80 transparent,
+  frameless, non-focusable, click-through, always-on-top overlay window. It
+  glides from the real cursor to the target, pulses a ring per click and hides
+  ~1.1 s after the action. Ordering is strict: gate → backend probe → clamp →
+  glide (overlay on screen) → inject → pulse → hold. **If the overlay cannot be
+  shown, nothing is injected.**
+- Native helpers per platform (`src/desktop/pointer/backend.ts`):
+  - **Windows** — `powershell.exe` runs an embedded C# P/Invoke shim
+    (`SetCursorPos` + `SendInput`), passed as `-EncodedCommand` UTF-16LE
+    base64. No compiler to install; UIPI/UAC still block elevated windows.
+  - **macOS** — `osascript -l JavaScript` posts `CGEventPost` events after
+    `CGPreflightPostEventAccess`; coordinates ride in argv, never in the
+    script text. Needs Accessibility; a signed helper is the reliable route
+    for a shipped Mac build.
+  - **Linux** — a small C helper using `dlopen` + XTest is compiled on demand
+    (`cc`/`gcc`, `-ldl`, no dev headers) into the app data directory. Wayland
+    and a missing `DISPLAY` are refused with a named reason; the
+    RemoteDesktop portal is not implemented.
+  - Anything else answers `unsupported-<platform>`, honestly.
+- `/cursor move x y` · `/cursor click left 640 400` — gated Electron command;
+  the browser preview refuses it as desktop-only.
+- Stage gate `GATE.02`: command execution armed but the pointer gate not.
+- Testing zone grows to 11 device checks (`pointer.gate` proves the closed gate
+  refuses `pointer`; `pointer.backend` reports the read-only probe, never
+  injects). Preview bridge refuses to arm pointer control.
+- 50 new tests (two new files plus additions to the existing tool, chat,
+  command, config and self-test suites): geometry/clamping, all three helper
+  command lines with a fake process runner, a real compile-and-run of the X11
+  helper source, overlay glide/pulse/hold/hide with fake timers, service
+  ordering and queueing, and the CursorDock renderer.
+
+### Honest limits
+- Real injection was exercised only as far as this display-less Linux
+  container allows: the X11 helper compiles against the system's
+  `libX11`/`libXtst` and fails with `cannot open X display`. The Windows
+  PowerShell shim and the macOS JXA script were verified through their argument
+  builders and a fake runner, not on real Windows/macOS desktops.
+- Wayland is refused by design, not worked around.
+
 ## [1.5.0] — Testing zone — 2026-12-15
 
 ### Added

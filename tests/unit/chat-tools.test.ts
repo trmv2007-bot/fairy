@@ -64,12 +64,12 @@ describe('ChatService tool loop', () => {
       onChunk: () => {},
       onState: () => {},
       onToolActivity: e => toolEvents.push(e),
-    }, { registry: reg, allowCommandExecution: () => false });
+    }, { registry: reg, allowCommandExecution: () => false, allowPointerControl: () => false });
 
     const result = await svc.send('status report');
     expect(result.content).toContain('Detected');
     // the tool actually ran once with the model's arguments
-    expect(executions).toEqual([{ name: 'system_info', argsJson: '{}', ctx: { allowCommandExecution: false } }]);
+    expect(executions).toEqual([{ name: 'system_info', argsJson: '{}', ctx: { allowCommandExecution: false, allowPointerControl: false } }]);
     // the second provider round-trip carries the assistant tool_calls + tool result
     const second = calls[1];
     expect(second?.tools).toBeDefined();
@@ -102,12 +102,34 @@ describe('ChatService tool loop', () => {
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
       allowCommandExecution: () => armed,
+      allowPointerControl: () => false,
     });
     await svc.send('who am i');
     expect(executions[0]?.ctx.allowCommandExecution).toBe(false);
     armed = true;
     await svc.send('who am i now');
     expect(executions[1]?.ctx.allowCommandExecution).toBe(true);
+  });
+
+  it('passes the pointer gate independently of the command gate (v1.6)', async () => {
+    const { gw } = scriptGateway([
+      { content: '', model: 'm', toolCalls: [{ id: 'p1', name: 'pointer', arguments: '{"action":"move","x":10,"y":10}' }] },
+      { content: 'Refused, Master. The pointer gate is closed.', model: 'm' },
+      { content: '', model: 'm', toolCalls: [{ id: 'p2', name: 'pointer', arguments: '{"action":"move","x":10,"y":10}' }] },
+      { content: 'Cursor moved.', model: 'm' },
+    ]);
+    const { reg, executions } = fakeRegistry({ pointer: { ok: true, json: '{"ok":true}', summary: 'move · 10,10', durationMs: 2 } });
+    let pointerArmed = false;
+    const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
+      registry: reg,
+      allowCommandExecution: () => false, // command gate stays closed throughout
+      allowPointerControl: () => pointerArmed,
+    });
+    await svc.send('point at this');
+    expect(executions[0]?.ctx).toEqual({ allowCommandExecution: false, allowPointerControl: false });
+    pointerArmed = true;
+    await svc.send('point at this now');
+    expect(executions[1]?.ctx).toEqual({ allowCommandExecution: false, allowPointerControl: true });
   });
 
   it('chains several tool hops before answering (multi-step)', async () => {
@@ -134,6 +156,7 @@ describe('ChatService tool loop', () => {
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
       allowCommandExecution: () => false,
+      allowPointerControl: () => false,
     });
 
     const result = await svc.send('look into fusion properly');
@@ -157,6 +180,7 @@ describe('ChatService tool loop', () => {
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
       allowCommandExecution: () => true,
+      allowPointerControl: () => false,
     });
     await expect(svc.send('loop forever')).rejects.toThrow(/tool calls only/);
     expect(executions.length).toBe(6); // MAX_TOOL_ROUNDS
@@ -187,7 +211,7 @@ describe('ChatService tool loop', () => {
       onChunk: () => {},
       onState: () => {},
       onToolActivity: e => events.push(e),
-    }, { registry: reg, allowCommandExecution: () => false });
+    }, { registry: reg, allowCommandExecution: () => false, allowPointerControl: () => false });
     const result = await svc.send('do the impossible');
     expect(result.content).toContain('mistake');
     // fakeRegistry.execute returns success for any name; the REAL registry returns
@@ -215,7 +239,7 @@ describe('ChatService steering (v1.3)', () => {
       onChunk: () => {},
       onState: () => {},
       onStep: e => steps.push(e.phase),
-    }, { registry: reg, allowCommandExecution: () => false });
+    }, { registry: reg, allowCommandExecution: () => false, allowPointerControl: () => false });
 
     // Steer while the first round is being answered: the tool executes inside
     // the turn, so hooking execute() is the only reliable moment.

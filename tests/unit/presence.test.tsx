@@ -79,7 +79,7 @@ describe('v0.7 presence shell', () => {
         section="chat" onSection={() => {}} onClose={() => {}} state="idle" config={config}
         brokerOnline chat={controller()} hasProvider onOpenProviders={() => {}} saving={false}
         notice={null} onSaveProvider={() => {}} onDeleteProvider={() => {}} onTogglePoolMember={() => {}}
-        onToggleCommandExecution={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
+        onToggleCommandExecution={() => {}} onTogglePointerControl={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
         theme="dark" accent="fairy" onTheme={() => {}} onAccent={() => {}}
       />,
     );
@@ -98,7 +98,7 @@ describe('v0.7 presence shell', () => {
         section="tests" onSection={() => {}} onClose={() => {}} state="idle" config={config}
         brokerOnline chat={controller()} hasProvider onOpenProviders={() => {}} saving={false}
         notice={null} onSaveProvider={() => {}} onDeleteProvider={() => {}} onTogglePoolMember={() => {}}
-        onToggleCommandExecution={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
+        onToggleCommandExecution={() => {}} onTogglePointerControl={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
         theme="dark" accent="fairy" onTheme={() => {}} onAccent={() => {}}
       />,
     );

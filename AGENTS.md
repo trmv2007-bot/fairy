@@ -12,8 +12,8 @@ Working notes: decisions, traps, and what is verified.
 - CHANGELOG covers 0.7.0–1.1.0. SECURITY.md documents the threat model and how
   to report privately; CONTRIBUTING.md documents the two-shell rule and the
   "never fake a capability" contract.
-- README says 22 slash commands and ten tools; keep those numbers in sync when
-  the lists change.
+- README's slash-command and tool counts drift as features land (29 commands,
+  15 tools as of v1.6); keep those numbers in sync when the lists change.
 
 ---
 
@@ -129,3 +129,40 @@ Working notes: decisions, traps, and what is verified.
   command-gate check calls `registry.execute('command_run', …, false)` rather
   than reading the setting, so it proves enforcement. The preview runs its own
   five checks over the dev bridge and labels them `scope: preview`.
+
+---
+
+## v1.6 — the visible cursor / desktop pointer control (2026-12)
+- Native component story (told to Master before code): Windows is the easy one
+  — PowerShell + embedded C# P/Invoke (`SetCursorPos`/`SendInput`) via
+  `-EncodedCommand` UTF-16LE base64, no compiler, UIPI/UAC still block elevated
+  windows. macOS needs Accessibility (TCC) for `CGEventPost`; `osascript -l
+  JavaScript` is best-effort and a signed native helper is the reliable route.
+  Linux is X11-only: a tiny C helper using `dlopen` + XTest is compiled on
+  demand with `cc`/`gcc -ldl` (no dev headers) into app data; Wayland refuses
+  with a named reason. The overlay window itself is Electron on all platforms.
+- Coordinates are screen DIPs everywhere (overlay, model, geometry); only
+  `toBackendPoint` in `main.ts` converts via `screen.dipToScreenPoint` on
+  win32/linux. `POINTER_OVERLAY_SIZE`/`POINTER_HOTSPOT` (26,26) in `main.ts`
+  must match `.f-cursor-pulse` left/top and `ARROW_PATH` in `CursorDock.tsx`.
+- `pointer` is gated by `allowPointerControl` (default off, separate from
+  `allowCommandExecution`), risk `act`, and rejects unknown argument keys
+  outright (learned from a failing test: extras like `shell` were silently
+  ignored before). `screen_info` is `read`. Registry: 15 tools, `HANDS`: 15.
+- Ordering contract in `PointerService.run`: probe → clamp → glide (overlay
+  shown) → `toBackendPoint` → inject → pulse → hold. Overlay failure means no
+  injection. Pulse failure after a landed click is cosmetic, not a failure.
+- `settings:setPointerControl` on macOS calls
+  `systemPreferences.isTrustedAccessibilityClient(true)` on arming; journalled
+  as `settings.pointer-control`. Preview bridge refuses arming (`ok:false`) and
+  `pointer.onEffect` is a no-op; `/cursor` is an `electron` command.
+- Device checks: 11. `pointer.gate` fails if `pointer` executes with the gate
+  closed (actually calls the tool); `pointer.backend` reports the read-only
+  probe (pass/skip), never injects.
+- Verified here: pointer/overlay/service/backend unit suites (36 tests), real
+  compile + run of `LINUX_POINTER_SOURCE` with system `cc` against real
+  `libX11.so.6`/`libXtst.so.6` — fails with `cannot open X display (is DISPLAY
+  set?)` in this container. NOT verified: real injection on any desktop, the
+  PowerShell shim and the JXA script on real Windows/macOS, and the overlay's
+  pixels (no display server in this workspace). Say so; never claim otherwise.
+- README now says 29 commands and 15 tools; keep in sync.

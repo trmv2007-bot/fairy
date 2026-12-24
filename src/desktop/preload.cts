@@ -6,6 +6,7 @@ import type {
   BrokerStateEvent,
   ChatChunkEvent,
   FairyBridge,
+  PointerEffectEvent,
   ReminderDueEvent,
   RuntimeStateEvent,
   SaveProviderPayload,
@@ -33,7 +34,11 @@ const bridge: FairyBridge = {
     poolStatus: () => ipcRenderer.invoke('settings:poolStatus'),
     acceptAgreement: () => ipcRenderer.invoke('settings:acceptAgreement'),
     setCommandExecution: (enabled: boolean) => ipcRenderer.invoke('settings:setCommandExecution', enabled),
+    setPointerControl: (enabled: boolean) => ipcRenderer.invoke('settings:setPointerControl', enabled),
     setFloatingOrb: (enabled: boolean) => ipcRenderer.invoke('settings:setFloatingOrb', enabled),
+  },
+  pointer: {
+    onEffect: (cb: (e: PointerEffectEvent) => void) => subscribe<PointerEffectEvent>('pointer:fx', cb),
   },
   chat: {
     send: (text: string) => ipcRenderer.invoke('chat:send', text),

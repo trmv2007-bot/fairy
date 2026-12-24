@@ -61,6 +61,9 @@ function deviceDeps(overrides: Partial<DeviceCheckDeps> = {}): DeviceCheckDeps {
       declarations: () => [{}, {}],
       execute: async () => ({ ok: false, summary: 'refused' }),
     },
+    pointer: {
+      probe: async () => ({ ok: true, backend: 'test-backend', reason: null, detail: 'stub probe' }),
+    },
     search: async () => 'x'.repeat(120),
     page: async () => 'y'.repeat(120),
     assertPublic: () => { throw new Error('not on the public internet'); },
@@ -73,8 +76,36 @@ describe('deviceChecks', () => {
   it('passes every check when the subsystems behave', async () => {
     const report = await runSelfChecks(deviceChecks(deviceDeps()));
     expect(report.failed, JSON.stringify(report.results)).toBe(0);
-    expect(report.passed).toBe(9);
+    expect(report.passed).toBe(11);
     expect(report.skipped).toBe(0);
+  });
+
+  it('reports the pointer backend honestly: pass when the probe answers, skip with the reason when it refuses', async () => {
+    const working = await runSelfChecks(deviceChecks(deviceDeps()));
+    const pass = working.results.find(r => r.id === 'pointer.backend');
+    expect(pass?.status).toBe('pass');
+    expect(pass?.detail).toContain('test-backend');
+
+    const wayland = await runSelfChecks(deviceChecks(deviceDeps({
+      pointer: { probe: async () => ({ ok: false, backend: 'linux-xtest', reason: 'Wayland session: blocked', detail: null }) },
+    })));
+    const skipped = wayland.results.find(r => r.id === 'pointer.backend');
+    expect(skipped?.status).toBe('skip');
+    expect(skipped?.detail).toContain('Wayland');
+
+    const detached = await runSelfChecks(deviceChecks(deviceDeps({ pointer: null })));
+    expect(detached.results.find(r => r.id === 'pointer.backend')?.status).toBe('skip');
+  });
+
+  it('fails the pointer gate if pointer executes with the toggle off', async () => {
+    const deps = deviceDeps({
+      registry: {
+        specs: () => [{}], declarations: () => [{}],
+        execute: async () => ({ ok: true, summary: 'clicked anyway' }),
+      },
+    });
+    const report = await runSelfChecks(deviceChecks(deps));
+    expect(report.results.find(r => r.id === 'pointer.gate')?.status).toBe('fail');
   });
 
   it('cleans up the probe task and reminder it created', async () => {
@@ -89,13 +120,15 @@ describe('deviceChecks', () => {
 
   it('skips unavailable subsystems with the reason instead of passing them', async () => {
     const report = await runSelfChecks(deviceChecks(deviceDeps({
-      fileProbe: null, tasks: null, reminders: null, registry: null, providerKeys: 0,
+      fileProbe: null, tasks: null, reminders: null, registry: null, pointer: null, providerKeys: 0,
     })));
     const byId = Object.fromEntries(report.results.map(r => [r.id, r]));
     expect(byId['files']?.status).toBe('skip');
     expect(byId['storage.tasks']?.status).toBe('skip');
     expect(byId['storage.reminders']?.status).toBe('skip');
     expect(byId['tools']?.status).toBe('skip');
+    expect(byId['pointer.gate']?.status).toBe('skip');
+    expect(byId['pointer.backend']?.status).toBe('skip');
     expect(byId['route']?.status).toBe('skip');
     expect(byId['route']?.detail).toContain('Providers');
     // Web checks do not depend on the database and still run.

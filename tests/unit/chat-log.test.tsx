@@ -72,7 +72,7 @@ describe('chat log visibility', () => {
         brokerOnline chat={controller(exchange)} hasProvider onOpenProviders={() => {}} saving={false}
         notice={null}
         onSaveProvider={() => {}} onDeleteProvider={() => {}} onTogglePoolMember={() => {}}
-        onToggleCommandExecution={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
+        onToggleCommandExecution={() => {}} onTogglePointerControl={() => {}} onToggleFloatingOrb={() => {}} onSuspend={() => {}} onResume={() => {}}
         theme="dark" accent="fairy" onTheme={() => {}} onAccent={() => {}}
       />,
     );

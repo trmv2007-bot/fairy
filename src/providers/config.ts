@@ -17,6 +17,8 @@ export interface FairyConfig {
   agreementAcceptedAt?: string;
   /** Master's explicit opt-in for the command_run tool (default: off). */
   allowCommandExecution?: boolean;
+  /** Master's explicit opt-in for the pointer tool (v1.6, default: off). */
+  allowPointerControl?: boolean;
   /** Floating orb widget (v0.6): borderless always-on-top companion eye (default: off). */
   floatingOrb?: boolean;
 }
@@ -127,6 +129,7 @@ export function loadConfig(raw: unknown): FairyConfig {
     ...(agreementAcceptedAt !== undefined ? { agreementAcceptedAt } : {}),
     ...(r.floatingOrb === true ? { floatingOrb: true } : {}),
     ...(r.allowCommandExecution === true ? { allowCommandExecution: true } : {}),
+    ...(r.allowPointerControl === true ? { allowPointerControl: true } : {}),
   };
   return cfg;
 }

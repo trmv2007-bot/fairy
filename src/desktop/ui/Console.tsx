@@ -37,6 +37,7 @@ export interface ConsoleProps {
   onDeleteProvider: (id: string) => void;
   onTogglePoolMember: (id: string) => void;
   onToggleCommandExecution: (enabled: boolean) => void;
+  onTogglePointerControl: (enabled: boolean) => void;
   onToggleFloatingOrb: (enabled: boolean) => void;
   onSuspend: () => void;
   onResume: () => void;
@@ -73,7 +74,7 @@ export function Console(props: ConsoleProps): React.ReactElement {
   const {
     section, onSection, onClose, state, config, brokerOnline, chat, hasProvider,
     onOpenProviders, saving, notice, onSaveProvider, onDeleteProvider, onTogglePoolMember,
-    onToggleCommandExecution, onToggleFloatingOrb, onSuspend, onResume, theme, accent,
+    onToggleCommandExecution, onTogglePointerControl, onToggleFloatingOrb, onSuspend, onResume, theme, accent,
     onTheme, onAccent,
   } = props;
   const [cmd, setCmd] = useState('');
@@ -398,7 +399,7 @@ export function Console(props: ConsoleProps): React.ReactElement {
             </button>
           ))}
           <div className="f-rail-foot">
-            <span className="f-label">v0.7 · Type-III</span>
+            <span className="f-label">v1.6 · Type-III</span>
             <span className="f-label" style={{ color: 'var(--f-dim)' }}>Eous · standby</span>
           </div>
         </nav>
@@ -554,6 +555,24 @@ export function Console(props: ConsoleProps): React.ReactElement {
                   {config?.allowCommandExecution === true ? 'ARMED' : 'disarmed'}
                 </strong>
               </div>
+              <div className="f-row" style={{ ...rowStyle, cursor: 'pointer' }}>
+                <label htmlFor="pointer-control" style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer' }}>
+                  <input
+                    id="pointer-control"
+                    type="checkbox"
+                    checked={config?.allowPointerControl === true}
+                    onChange={e => onTogglePointerControl(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Desktop pointer control</strong>
+                    <br />
+                    <span style={{ color: 'var(--f-muted)', fontSize: 11 }}>real cursor move and click — a visible Fairy cursor marks every target; macOS asks for Accessibility</span>
+                  </span>
+                </label>
+                <strong style={{ color: config?.allowPointerControl === true ? 'var(--f-warn)' : 'var(--f-dim)' }}>
+                  {config?.allowPointerControl === true ? 'ARMED' : 'disarmed'}
+                </strong>
+              </div>
               <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                 <button type="button" className="f-btn" onClick={onSuspend}>Suspend operations</button>
                 <button type="button" className="f-btn" onClick={onResume}>Resume</button>
@@ -618,11 +637,12 @@ export function Console(props: ConsoleProps): React.ReactElement {
               </p>
               {[...HANDS, ...WEB_HANDS].map(hand => {
                 const web = WEB_HANDS.some(h => h.tool === hand.tool);
-                const live = web
-                  ? true
-                  : !previewShell && hand.tool === 'command_run'
-                    ? config?.allowCommandExecution === true
-                    : !previewShell;
+                const armed = hand.tool === 'command_run'
+                  ? config?.allowCommandExecution === true
+                  : hand.tool === 'pointer'
+                    ? config?.allowPointerControl === true
+                    : true;
+                const live = web || (!previewShell && armed);
                 const blocked = hand.broker === true && !brokerOnline;
                 return (
                   <div className="f-row" style={{ alignItems: 'flex-start', marginBottom: 5 }} key={hand.tool}>

@@ -5,6 +5,7 @@
 // (no database, no tool registry) the check skips with the reason rather than
 // pretending to pass.
 import type { SelfCheck } from '../system/selftest.js';
+import type { PointerAvailability } from '../system/pointer.js';
 
 export interface DeviceCheckDeps {
   /** Write → read → delete a probe file in the app's data directory. */
@@ -24,9 +25,11 @@ export interface DeviceCheckDeps {
     execute(
       name: string,
       args: string,
-      ctx: { allowCommandExecution: boolean },
+      ctx: { allowCommandExecution: boolean; allowPointerControl: boolean },
     ): Promise<{ ok: boolean; summary: string }>;
   } | null;
+  /** Read-only probe of the native pointer backend; never injects input. */
+  pointer: { probe(): Promise<PointerAvailability> } | null;
   search: (query: string) => Promise<string>;
   page: (url: string) => Promise<string>;
   assertPublic: (url: string) => void;
@@ -100,10 +103,36 @@ export function deviceChecks(deps: DeviceCheckDeps): SelfCheck[] {
         const exec = await deps.registry.execute(
           'command_run',
           JSON.stringify({ command: 'whoami' }),
-          { allowCommandExecution: false },
+          { allowCommandExecution: false, allowPointerControl: false },
         );
         if (exec.ok) throw new Error('command_run executed even with the gate closed');
         return 'command_run refused with the toggle off';
+      },
+    },
+    {
+      id: 'pointer.gate',
+      label: 'Pointer gate',
+      run: async () => {
+        if (deps.registry === null) return { skip: 'the tool registry is not attached' };
+        // Same discipline as the command gate: even with pointer control armed
+        // in settings, a closed gate context must refuse before any backend runs.
+        const exec = await deps.registry.execute(
+          'pointer',
+          JSON.stringify({ action: 'click', x: 0, y: 0 }),
+          { allowCommandExecution: false, allowPointerControl: false },
+        );
+        if (exec.ok) throw new Error('pointer executed even with the gate closed');
+        return 'pointer refused with the toggle off';
+      },
+    },
+    {
+      id: 'pointer.backend',
+      label: 'Pointer backend',
+      run: async () => {
+        if (deps.pointer === null) return { skip: 'the pointer backend is not attached' };
+        const a = await deps.pointer.probe();
+        if (!a.ok) return { skip: a.reason ?? `${a.backend} is unavailable on this machine` };
+        return `${a.backend}${a.detail !== null ? ` · ${a.detail}` : ''}`;
       },
     },
     {

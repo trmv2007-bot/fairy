@@ -22,9 +22,10 @@ isn't.
 
 | Capability | State | Where |
 |---|---|---|
-| OS hands: system info, power, windows, file search/read, network diagnostics, open path/URL, guarded command run | Real | `src/system/tools.ts` |
+| OS hands: system info, power, windows, screen readout, file search/read, network diagnostics, open path/URL, guarded command run | Real | `src/system/tools.ts` |
+| Desktop cursor: real mouse move/click behind a second gate, marked by a visible click-through Fairy cursor | Real in Electron; native helpers unit-tested, see limits | `src/desktop/pointer/` |
 | Internet hands: live search, page fetch, URL guard | Real | `src/system/web.ts` |
-| Slash-command harness (22 commands) with capability matrix | Real | `src/desktop/ui/commands.ts` |
+| Slash-command harness (29 commands) with capability matrix | Real | `src/desktop/ui/commands.ts` |
 | Persistent transcript + facts (SQLite in Electron, localStorage in the preview) | Real | `src/storage/`, `src/desktop/ui/preview-memory.ts` |
 | Device specs and location, with provenance rather than guesses | Real | `src/system/location.ts`, `src/desktop/ui/environment.ts` |
 | Provider pool, key vault, failover, `doctor` | Real | `src/providers/`, `src/desktop/doctor.ts` |
@@ -52,7 +53,7 @@ desktop with `npm run build && npm run dev` and drop the images into
 
 ## What Fairy can do
 
-### Hands (ten registered tools)
+### Hands (fifteen registered tools)
 
 | Tool | Risk | What it returns |
 |---|---|---|
@@ -62,13 +63,20 @@ desktop with `npm run build && npm run dev` and drop the images into
 | `fs_search` | read | filename search inside allowed roots |
 | `fs_read_text` | read | capped text read inside allowed roots |
 | `net_diagnostics` | read | DNS resolution and TCP reachability |
+| `screen_info` | read | displays in screen DIPs, cursor position, pointer-backend availability |
 | `shell_open` | write | open a path or URL in the OS handler |
 | `command_run` | exec | one command, allow-list + explicit arm switch |
+| `pointer` | act | move/click the real mouse, marked by a visible Fairy cursor |
 | `web_search` | read | dated news + encyclopedia evidence block |
 | `web_fetch` | read | one public page reduced to readable text |
+| `reminder` | act | one-off reminders (set/list/cancel) |
+| `research` | read | deep research brief from live web sources |
+| `task` | act | durable task queue (add/list/requeue) |
 
 `command_run` is gated twice: the config flag `allowCommandExecution` must be
-armed, and the binary must be on the allow-list. The web tools refuse loopback,
+armed, and the binary must be on the allow-list. `pointer` has its own separate
+arm switch, `allowPointerControl` — arming command execution does not arm the
+mouse. The web tools refuse loopback,
 RFC1918, link-local, `.local`, `.internal` and `.onion` destinations before any
 request is made, and cap every response.
 
@@ -80,9 +88,33 @@ close). Commands declare an explicit effect, so the UI never pretends:
 - `local` — handled in the renderer (`/status`, `/theme`, `/help`, `/clear`)
 - `model` — becomes a directive to the model (`/search`, `/page`, `/remember`)
 - `electron` — needs the packaged app and is refused, with a reason, in the
-  browser preview (`/doctor`, `/arm`, `/voice`)
+  browser preview (`/doctor`, `/arm`, `/voice`, `/cursor`)
 
 Suggestion chips send immediately instead of only filling the input.
+
+### The visible cursor (v1.6)
+
+`pointer` drives the real mouse, and Master sees it happen. A small
+always-on-top, transparent, click-through overlay window (`?view=cursor`, 80×80)
+glides from the current cursor position to the target, pulses a ring per
+click, and hides about a second later. The order is strict: **gate → backend
+probe → clamp to a real display → glide (overlay on screen) → inject → pulse →
+hold**. If the overlay cannot be shown, nothing is injected.
+
+Coordinates are screen DIPs with the origin at the primary display's top-left
+(negative on displays left of or above it); the injector converts to physical
+pixels where the platform needs it. Each platform has its own native helper:
+
+| Platform | Route | Needs | Honest limit |
+|---|---|---|---|
+| Windows | `powershell.exe` + embedded C# P/Invoke (`SetCursorPos`, `SendInput`) via `-EncodedCommand` | built-in PowerShell 5+ | UIPI/UAC still block elevated windows and the secure desktop |
+| macOS | `osascript -l JavaScript` posting `CGEventPost` after `CGPreflightPostEventAccess` | Accessibility (TCC) permission — arming asks once | a signed native helper is the reliable route for a shipped build |
+| Linux (X11) | small C helper using `dlopen` + XTest, compiled on demand into app data (`cc`/`gcc`, `-ldl`) | a C compiler and `libX11`/`libXtst` runtime | Wayland refuses with a named reason; the RemoteDesktop portal is not implemented |
+| anything else | none | — | reports `unsupported-<platform>` |
+
+When the backend cannot inject, `screen_info` and the helper say why — Wayland
+session, no `DISPLAY`, missing Accessibility permission, missing PowerShell —
+and nothing is faked. The browser preview refuses to arm pointer control.
 
 ### Internet, with provenance
 
@@ -108,14 +140,19 @@ src/desktop/          Electron main process
   doctor.ts             provider probe (npm run doctor)
   preload.cts           typed contextBridge -> window.fairy
 src/system/           electron-free, unit-testable
-  tools.ts              10 tool specs, executors, gating
+  tools.ts              15 tool specs, executors, gating
+  pointer.ts            screen-DIP geometry, clamping, button validation
+src/desktop/pointer/  desktop cursor: native helpers, overlay motion, service
+  backend.ts            win32 (PowerShell/C#), darwin (JXA), linux (XTest C helper)
+  overlay.ts            glide / pulse / hold state machine (electron-free)
+  service.ts            gate → probe → clamp → glide → inject → pulse → hold
   web.ts                search, fetch, HTML->text, URL guard
   location.ts           device > network > timezone > none
 src/providers/        routing, key vault, failover
 src/storage/          fairy.db journal + transcripts
 src/desktop/ui/       sandboxed renderer
-  Stage · HoloCore · Console · OrbDock
-  commands.ts           the slash harness (22 commands)
+  Stage · HoloCore · Console · OrbDock · CursorDock
+  commands.ts           the slash harness (29 commands)
   environment.ts        browser probes for specs/location
   theme.css             H.D.D. design tokens
 src/native/           broker client (JSON lines over a pipe)
@@ -163,8 +200,8 @@ npm run test:native   # .NET 8 broker suite
 npm run test:e2e      # Playwright + Electron (Linux CI: xvfb-run -a)
 ```
 
-Current: 29 unit files / 262 tests, 5 integration + security files / 20 tests
-(2 skipped pending a Windows host). The e2e suite drives a local mock LLM, so no
+Current: 38 unit files, 4 integration files and 1 security file — 385 tests
+passing, 2 skipped pending a Windows host. The e2e suite drives a local mock LLM, so no
 network and no real key are needed. Native tests cover policy approvals,
 path-jail escapes, egress provenance, recovery and the upgrade gate.
 
@@ -196,6 +233,13 @@ installer, DMG and AppImage on their native runners.
 
 - Windows-first. The TypeScript track runs anywhere Node 24 runs; the native
   broker is .NET 8 and DPAPI paths are Windows-specific.
+- The desktop pointer's Windows and macOS helpers are verified through their
+  command lines and a fake process runner, not yet on real Windows/macOS
+  desktops; only the Linux X11 helper has been compiled and run for real (in a
+  display-less container, where it correctly reports that it cannot open an X
+  display). See CHANGELOG 1.6.0.
+- The overlay window has not been photographed or visually verified — this
+  workspace has no display server.
 - The hosted preview uses a keyless third-party model. It is a demo of the
   shell, not the product's routing or tool loop.
 - No code signing yet, so Windows SmartScreen will warn on the installer.

@@ -181,6 +181,21 @@ export const COMMANDS: CommandSpec[] = [
       : `Run the allowlisted diagnostic: ${args.trim()}.`,
   },
   {
+    name: 'cursor',
+    args: 'move x y · click [left|right|middle] x y',
+    summary: 'Move or click the real mouse pointer — needs pointer control armed.',
+    category: 'control',
+    effect: 'electron',
+    gated: true,
+    prompt: (args) => {
+      const a = args.trim();
+      if (a === '') {
+        return 'Show me the pointer in action: call screen_info first, then use the pointer tool to glide the cursor to the centre of the primary display. Do not click anything.';
+      }
+      return `Using the pointer tool (call screen_info first if you need the display layout or cursor position): ${a}. Move the real cursor there, or click at the position I named, and report the outcome verbatim.`;
+    },
+  },
+  {
     name: 'search',
     args: 'query',
     summary: 'Search the live web now and show the raw, dated results.',
@@ -311,8 +326,10 @@ export const HANDS: Hand[] = [
   { tool: 'fs_search', label: 'File search', effect: 'read', detail: 'name search under home, credential paths withheld' },
   { tool: 'fs_read_text', label: 'File read', effect: 'read', detail: 'UTF-8 text up to 32 KB under home' },
   { tool: 'net_diagnostics', label: 'Network probe', effect: 'read', detail: 'interfaces, DNS, TCP 443/80 latency' },
+  { tool: 'screen_info', label: 'Screen readout', effect: 'read', detail: 'displays, DIP bounds, cursor position, pointer availability' },
   { tool: 'shell_open', label: 'Open target', effect: 'act', detail: 'http(s) URL or a file under home' },
   { tool: 'command_run', label: 'Command run', effect: 'act', detail: 'allowlisted diagnostics only', gated: true },
+  { tool: 'pointer', label: 'Desktop pointer', effect: 'act', detail: 'real cursor move and click, marked by a visible Fairy cursor', gated: true },
 ];
 
 const BY_NAME = new Map(COMMANDS.map(c => [c.name, c]));

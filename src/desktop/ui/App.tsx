@@ -75,6 +75,18 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const onTogglePointerControl = useCallback(async (enabled: boolean) => {
+    try {
+      const res = await window.fairy.settings.setPointerControl(enabled);
+      if (res.config) setConfig(res.config);
+      setNotice(res.ok
+        ? (enabled ? 'Desktop pointer control armed — Fairy shows a cursor before every click' : 'Desktop pointer control disarmed')
+        : (res.error ?? 'toggle failed'));
+    } catch (err) {
+      setNotice(`toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, []);
+
   const onToggleFloatingOrb = useCallback(async (enabled: boolean) => {
     try {
       const res = await window.fairy.settings.setFloatingOrb(enabled);
@@ -180,6 +192,7 @@ export function App(): React.ReactElement {
           onDeleteProvider={(id) => void onDeleteProvider(id)}
           onTogglePoolMember={(id) => void onTogglePoolMember(id)}
           onToggleCommandExecution={(enabled) => void onToggleCommandExecution(enabled)}
+          onTogglePointerControl={(enabled) => void onTogglePointerControl(enabled)}
           onToggleFloatingOrb={(enabled) => void onToggleFloatingOrb(enabled)}
           onSuspend={() => setState('paused')}
           onResume={() => setState('idle')}

@@ -103,14 +103,28 @@ describe('command metadata', () => {
 });
 
 describe('capability matrix', () => {
-  it('lists every hand (OS, internet, reminder, research, tasks) with honest gating', () => {
-    expect(HANDS).toHaveLength(13);
+  it('lists every hand (OS, internet, reminder, research, tasks, pointer) with honest gating', () => {
+    expect(HANDS).toHaveLength(15);
     expect(HANDS.filter(h => WEB_HANDS.some(w => w.tool === h.tool))).toHaveLength(2);
     expect(HANDS.find(h => h.tool === 'reminder')?.effect).toBe('act');
     const gated = HANDS.filter(h => h.gated).map(h => h.tool);
-    expect(gated).toEqual(['command_run']);
+    expect(gated).toEqual(['command_run', 'pointer']);
     expect(HANDS.find(h => h.tool === 'window_list')?.broker).toBe(true);
+    expect(HANDS.find(h => h.tool === 'screen_info')?.effect).toBe('read');
+    expect(HANDS.find(h => h.tool === 'pointer')?.effect).toBe('act');
     for (const hand of HANDS) expect(hand.detail.length).toBeGreaterThan(8);
+  });
+
+  it('exposes /cursor as a gated Electron command that runs the pointer tool', () => {
+    const cursor = findCommand('cursor');
+    expect(cursor).not.toBeNull();
+    expect(cursor?.effect).toBe('electron');
+    expect(cursor?.gated).toBe(true);
+    expect(needsDesktop(cursor!)).toBe(true);
+    const prompt = commandPrompt(cursor!, 'click left 640 400') ?? '';
+    expect(prompt).toContain('screen_info');
+    expect(prompt).toContain('click left 640 400');
+    expect(commandPrompt(cursor!, '')).toContain('Do not click anything');
   });
 
   it('only advertises tools that the command harness references', () => {

@@ -73,6 +73,8 @@ export interface ChatTools {
   registry: ToolRegistry;
   /** Read fresh from settings each round — Master may flip it mid-conversation. */
   allowCommandExecution(): boolean;
+  /** Read fresh from settings each round (v1.6) — the pointer gate. */
+  allowPointerControl(): boolean;
 }
 
 const MAX_STEER_TEXT = 1_000;
@@ -90,12 +92,17 @@ const SYSTEM_PROMPT =
   'about your origins or motives, call it classified, flatly. ' +
   'You are not a text-only curio: you command real device tools — system_info, ' +
   'power_status, window_list, fs_search, fs_read_text, net_diagnostics, ' +
-  'shell_open, command_run — plus live internet hands: web_search and web_fetch. ' +
+  'screen_info, shell_open, command_run, pointer — plus live internet hands: ' +
+  'web_search and web_fetch. ' +
   'You are never limited to conversation: anything current, factual or external ' +
   'is one tool call away. Search first for news, versions, prices or anything ' +
   'after your training data, then cite publisher and date. When Master\'s request depends on facts about this ' +
   'device (hardware, files, power, network, windows) or an action on it (open a ' +
   'URL or file), CALL the tool instead of guessing or asking Master to check. ' +
+  'For physical control of the mouse, call screen_info first to learn the display ' +
+  'layout and cursor position in screen DIPs, then pointer with action move or ' +
+  'click. Both command_run and pointer sit behind Master\'s separate toggles in ' +
+  'the Status tab; when a toggle is off, refuse and name the toggle. ' +
   'Report tool numbers verbatim and precisely. If a tool returns an error or a ' +
   'policy refusal, say exactly that, plainly — never fabricate device data. ' +
   'Operating this computer is your specialty, not a favour: when a request maps ' +
@@ -285,7 +292,10 @@ export class ChatService {
           const exec = await this.tools.registry.execute(
             call.name,
             call.arguments,
-            { allowCommandExecution: this.tools.allowCommandExecution() },
+            {
+              allowCommandExecution: this.tools.allowCommandExecution(),
+              allowPointerControl: this.tools.allowPointerControl(),
+            },
           );
           this.journal?.append({
             type: 'tool.executed',

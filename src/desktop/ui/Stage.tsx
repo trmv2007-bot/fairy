@@ -59,6 +59,14 @@ function observe(config: PersistedConfigWire | null, brokerOnline: boolean, snap
       };
     }
   }
+  if (config?.allowPointerControl !== true) {
+    return {
+      code: 'GATE.02',
+      body: <>Command execution is armed, but the pointer gate is not. I can run diagnostics; I cannot yet move the cursor for you. <em>Two switches, Master.</em></>,
+      action: 'Inspect gates',
+      section: 'status',
+    };
+  }
   return {
     code: 'IDLE.04',
     body: <>All systems nominal. The electricity meter is turning, as agreed. <em>Awaiting instruction.</em></>,

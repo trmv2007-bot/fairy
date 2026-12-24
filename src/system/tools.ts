@@ -5,8 +5,9 @@
 // lives on, each one a named tool the model can call:
 //
 //   read: system_info, power_status, window_list, fs_search, fs_read_text,
-//         net_diagnostics
-//   act:  shell_open, command_run (behind Master's explicit toggle)
+//         net_diagnostics, screen_info
+//   act:  shell_open, command_run (behind Master's explicit toggle),
+//         pointer (v1.6 — behind Master's separate pointer-control toggle)
 //
 // Privacy model: tool results may reach the cloud provider as tool messages.
 // They are therefore 'internal' scope data and only flow to providers whose
@@ -22,6 +23,12 @@ import type { LocationFix } from './location.js';
 import { systemTimezone } from './location.js';
 import path from 'node:path';
 import type { CloudToolSpec } from '../providers/cloud.js';
+import {
+  parsePointerButton,
+  type PointerActionOutcome,
+  type PointerButton,
+  type PointerInfo,
+} from './pointer.js';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -40,6 +47,8 @@ export interface ToolSpec {
 export interface ToolExecContext {
   /** Master's toggle — command_run refuses (with a correction hint) when off. */
   allowCommandExecution: boolean;
+  /** Master's separate toggle (v1.6) — pointer refuses when off. */
+  allowPointerControl: boolean;
 }
 
 export interface ToolExecResult {
@@ -99,6 +108,16 @@ export interface SystemDeps {
     add(text: string, dueAt: number): { id: number; dueAt: number };
     pending(): { id: number; text: string; dueAt: number }[];
     cancel(id: number): boolean;
+  };
+  /**
+   * Desktop pointer (v1.6). Electron-free by injection: the main process
+   * provides screen geometry + the native injector; the tool layer only gates
+   * and validates. Coordinates are screen DIPs.
+   */
+  pointer: {
+    info(): Promise<PointerInfo>;
+    move(x: number, y: number): Promise<PointerActionOutcome>;
+    click(x: number, y: number, button: PointerButton, count: number): Promise<PointerActionOutcome>;
   };
   now(): number;
 }
@@ -257,6 +276,18 @@ const SPECS: ToolSpec[] = [
     },
   },
   {
+    name: 'screen_info',
+    label: 'screen readout',
+    risk: 'read',
+    description:
+      'Read the display layout and pointer state before using the pointer tool: every display ' +
+      '(id, label, bounds in screen DIPs with the origin at the primary display top-left, scale ' +
+      'factor, primary flag), the current OS cursor position in the same DIP space, and whether ' +
+      'desktop pointer control is actually available on this machine (with the reason when it is ' +
+      'not). Coordinates can be negative on monitors placed left of or above the primary one.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'shell_open',
     label: 'open target',
     risk: 'act',
@@ -288,6 +319,33 @@ const SPECS: ToolSpec[] = [
         args: { type: 'array', items: { type: 'string', maxLength: 64 }, description: 'plain arguments, no shell syntax', maxItems: 4 },
       },
       required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'pointer',
+    label: 'desktop pointer',
+    risk: 'act',
+    description:
+      'Move the real OS mouse cursor or click with it. A visible Fairy cursor glides to the target ' +
+      'first, then the native helper injects the input. Coordinates are screen DIPs from screen_info ' +
+      '(origin at the primary display top-left; negative on displays left of or above it); a point ' +
+      'off the desktop is clamped to the nearest display and the result says so. Use action:"move" ' +
+      'to hover and action:"click" to press a button (left default, right, middle; count 1-3 for ' +
+      'double/triple click). Requires Master to have enabled "Desktop pointer control" in the Status ' +
+      'tab; otherwise it refuses with instructions. If the result has ok:false, report the error ' +
+      '(Wayland, Accessibility permission, no display) verbatim — nothing was clicked. Call ' +
+      'screen_info first when you do not know the display layout or the current cursor position.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['move', 'click'], description: 'move the cursor, or click at the point' },
+        x: { type: 'integer', minimum: -100000, maximum: 100000, description: 'horizontal screen DIP coordinate' },
+        y: { type: 'integer', minimum: -100000, maximum: 100000, description: 'vertical screen DIP coordinate' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'button for action:"click" (default left)' },
+        count: { type: 'integer', minimum: 1, maximum: 3, description: 'click count for action:"click" (default 1)' },
+      },
+      required: ['action', 'x', 'y'],
       additionalProperties: false,
     },
   },
@@ -435,6 +493,16 @@ export class ToolRegistry {
     return v;
   }
 
+  /** Strict integer argument within [min, max]; floats, strings and NaN are rejected. */
+  private int(a: Record<string, unknown>, key: string, min: number, max: number): number {
+    const v = a[key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v)) {
+      throw new Error(`'${key}' must be an integer`);
+    }
+    if (v < min || v > max) throw new Error(`'${key}' must be between ${min} and ${max}`);
+    return v;
+  }
+
   /** Resolve a user-supplied path inside an allowed root; throws when it escapes or is sensitive. */
   private resolveInRoots(p: string): string {
     const roots = this.deps.roots();
@@ -476,8 +544,10 @@ export class ToolRegistry {
         case 'fs_search': return await this.fsSearch(args, started);
         case 'fs_read_text': return await this.fsReadText(args, started);
         case 'net_diagnostics': return await this.netDiagnostics(args, started);
+        case 'screen_info': return await this.screenInfo(started);
         case 'shell_open': return await this.shellOpen(args, started);
         case 'command_run': return await this.commandRun(args, ctx, started);
+        case 'pointer': return await this.pointerTool(args, ctx, started);
         case 'web_search': return await this.webSearchTool(args, started);
         case 'web_fetch': return await this.webFetchTool(args, started);
         case 'reminder': return await this.reminderTool(args, started);
@@ -754,6 +824,75 @@ export class ToolRegistry {
       `exit ${r.code}${r.timedOut ? ' (timed out)' : ''} · ${capString(command, 40)}`,
       started,
     );
+  }
+
+  // ── Desktop pointer (v1.6) ────────────────────────────────────────────────
+
+  private async screenInfo(started: number): Promise<ToolExecResult> {
+    const info = await this.deps.pointer.info();
+    const avail = info.availability;
+    return result(
+      true,
+      {
+        displays: info.displays,
+        cursor: info.cursor,
+        pointerControl: {
+          available: avail.ok,
+          backend: avail.backend,
+          reason: avail.reason,
+          detail: avail.detail,
+        },
+        coordinateSpace: 'screen DIPs; origin at the primary display top-left, negative on displays left of or above it',
+      },
+      `${info.displays.length} display${info.displays.length === 1 ? '' : 's'} · pointer ${avail.ok ? 'available' : 'unavailable'}`,
+      started,
+    );
+  }
+
+  private async pointerTool(
+    args: Record<string, unknown>,
+    ctx: ToolExecContext,
+    started: number,
+  ): Promise<ToolExecResult> {
+    if (!ctx.allowPointerControl) {
+      return err(
+        {
+          error: 'desktop pointer control is disabled',
+          hint: 'Master must enable “Desktop pointer control” in the Status tab. Tell Master exactly that.',
+        },
+        'pointer disabled — needs Master\'s toggle',
+        started,
+      );
+    }
+    // Real mouse input is act-risk: reject any argument we do not understand
+    // rather than quietly ignoring it, so a confused model cannot smuggle a
+    // stray "shell"/"command" key alongside a click and believe it ran.
+    const allowedKeys = new Set(['action', 'x', 'y', 'button', 'count']);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`unexpected argument '${capString(key, 32)}' for pointer`);
+    }
+    const action = this.str(args, 'action', 8);
+    if (action !== 'move' && action !== 'click') throw new Error("'action' must be 'move' or 'click'");
+    const x = this.int(args, 'x', -100000, 100000);
+    const y = this.int(args, 'y', -100000, 100000);
+    let button: PointerButton = 'left';
+    let count = 1;
+    if (action === 'click') {
+      if (args['button'] !== undefined) {
+        const parsed = parsePointerButton(args['button']);
+        if (parsed === null) throw new Error("'button' must be one of left, right, middle");
+        button = parsed;
+      }
+      if (args['count'] !== undefined) count = this.int(args, 'count', 1, 3);
+    }
+    const outcome = action === 'click'
+      ? await this.deps.pointer.click(x, y, button, count)
+      : await this.deps.pointer.move(x, y);
+    const where = `${outcome.x},${outcome.y}${outcome.clamped ? ' (clamped)' : ''}`;
+    const summary = outcome.ok
+      ? `${action}${action === 'click' ? ` ${button}${count > 1 ? ` ×${count}` : ''}` : ''} · ${where}`
+      : `${action} failed · ${outcome.error ?? 'unknown error'}`;
+    return result(outcome.ok, outcome, summary, started);
   }
 
   // ── Research + task queue ─────────────────────────────────────────────────

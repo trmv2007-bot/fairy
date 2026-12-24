@@ -9,7 +9,9 @@ import {
   isSensitivePath,
   toolDeclarations,
   type SystemDeps,
+  type ToolExecContext,
 } from '../../src/system/tools.js';
+import type { PointerActionOutcome, PointerButton, PointerInfo } from '../../src/system/pointer.js';
 
 let root = '';
 
@@ -46,24 +48,41 @@ function fakeDeps(over: Partial<SystemDeps> = {}): SystemDeps {
       pending: () => [{ id: 1, text: 'stub', dueAt: 1_800_000_000_000 }],
       cancel: (id: number) => id === 1,
     },
+    pointer: {
+      info: async (): Promise<PointerInfo> => ({
+        availability: { ok: false, backend: 'test-backend', reason: 'not attached in this test double', detail: null },
+        displays: [{ id: '1', label: 'Primary', bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1, primary: true }],
+        cursor: null,
+      }),
+      move: async (x: number, y: number): Promise<PointerActionOutcome> => ({
+        ok: true, action: 'move', x, y, clamped: false, displayId: '1', button: null, count: null, backend: 'test-backend', error: null, durationMs: 1,
+      }),
+      click: async (x: number, y: number, button: PointerButton, count: number): Promise<PointerActionOutcome> => ({
+        ok: true, action: 'click', x, y, clamped: false, displayId: '1', button, count, backend: 'test-backend', error: null, durationMs: 1,
+      }),
+    },
     ...over,
   };
 }
 
-const noGate = { allowCommandExecution: false };
-const armed = { allowCommandExecution: true };
+/** Command gate closed, pointer gate closed. */
+const noGate: ToolExecContext = { allowCommandExecution: false, allowPointerControl: false };
+/** Command gate armed; pointer gate still closed (the v1.5 default). */
+const armed: ToolExecContext = { allowCommandExecution: true, allowPointerControl: false };
+/** Pointer gate armed; command gate closed. */
+const pointerArmed: ToolExecContext = { allowCommandExecution: false, allowPointerControl: true };
 
 describe('ToolRegistry specs', () => {
-  it('exposes thirteen tools with JSON-serializable OpenAI declarations', () => {
+  it('exposes fifteen tools with JSON-serializable OpenAI declarations', () => {
     const reg = new ToolRegistry(fakeDeps());
     const specs = reg.specs();
     expect(specs.map(s => s.name).sort()).toEqual([
       'command_run', 'fs_read_text', 'fs_search', 'net_diagnostics',
-      'power_status', 'reminder', 'research', 'shell_open', 'system_info', 'task',
-      'web_fetch', 'web_search', 'window_list',
+      'pointer', 'power_status', 'reminder', 'research', 'screen_info', 'shell_open',
+      'system_info', 'task', 'web_fetch', 'web_search', 'window_list',
     ]);
     const decl = reg.declarations();
-    expect(decl.length).toBe(13);
+    expect(decl.length).toBe(15);
     for (const d of decl) {
       expect(d.type).toBe('function');
       expect(d.function.name.length).toBeGreaterThan(0);
@@ -78,7 +97,9 @@ describe('ToolRegistry specs', () => {
     const reg = new ToolRegistry(fakeDeps());
     const acts = reg.specs().filter(s => s.risk === 'act').map(s => s.name);
     // reminder is act-risk: it writes durable state even though it is harmless.
-    expect(acts.sort()).toEqual(['command_run', 'reminder', 'shell_open', 'task']);
+    // pointer is act-risk: it drives the real mouse. screen_info stays read-only.
+    expect(acts.sort()).toEqual(['command_run', 'pointer', 'reminder', 'shell_open', 'task']);
+    expect(reg.specs().find(s => s.name === 'screen_info')?.risk).toBe('read');
   });
 });
 
@@ -326,6 +347,153 @@ describe('command_run', () => {
     } finally {
       delete process.env.FAIRY_TEST_SECRET;
     }
+  });
+});
+
+describe('screen_info and pointer (v1.6)', () => {
+  it('screen_info reports displays, cursor and honest pointer availability', async () => {
+    const base = fakeDeps();
+    const reg = new ToolRegistry(fakeDeps({
+      pointer: { ...base.pointer, info: async () => ({
+        availability: { ok: true, backend: 'linux-xtest', reason: null, detail: 'XTest ok' },
+        displays: [
+          { id: '1', label: 'Primary', bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1, primary: true },
+          { id: '2', label: 'Left', bounds: { x: -1280, y: 0, width: 1280, height: 1024 }, scaleFactor: 1, primary: false },
+        ],
+        cursor: { x: -20, y: 300 },
+      }) },
+    }));
+    const r = await reg.execute('screen_info', '{}', noGate);
+    expect(r.ok).toBe(true);
+    const payload = JSON.parse(r.json) as {
+      displays: { id: string; bounds: { x: number } }[];
+      cursor: { x: number; y: number };
+      pointerControl: { available: boolean; backend: string; reason: string | null };
+    };
+    expect(payload.displays).toHaveLength(2);
+    expect(payload.displays[1]?.bounds.x).toBe(-1280);
+    expect(payload.cursor).toEqual({ x: -20, y: 300 });
+    expect(payload.pointerControl).toMatchObject({ available: true, backend: 'linux-xtest', reason: null });
+    expect(r.summary).toBe('2 displays · pointer available');
+
+    const denied = await new ToolRegistry(fakeDeps()).execute('screen_info', '{}', noGate);
+    expect(JSON.parse(denied.json)).toMatchObject({ pointerControl: { available: false, reason: 'not attached in this test double' } });
+    expect(denied.summary).toContain('pointer unavailable');
+  });
+
+  it('pointer refuses while the pointer gate is closed, even when the command gate is armed', async () => {
+    let touched = 0;
+    const base = fakeDeps();
+    const reg = new ToolRegistry(fakeDeps({
+      pointer: {
+        ...base.pointer,
+        move: async () => { touched++; throw new Error('backend must not run while gated'); },
+        click: async () => { touched++; throw new Error('backend must not run while gated'); },
+      },
+    }));
+    for (const ctx of [noGate, armed]) {
+      const r = await reg.execute('pointer', JSON.stringify({ action: 'click', x: 10, y: 20 }), ctx);
+      expect(r.ok).toBe(false);
+      const payload = JSON.parse(r.json) as { error: string; hint: string };
+      expect(payload.error).toContain('disabled');
+      expect(payload.hint).toContain('Desktop pointer control');
+      expect(payload.hint).toContain('Status tab');
+      expect(r.summary).toContain('needs Master\'s toggle');
+    }
+    expect(touched).toBe(0);
+  });
+
+  it('pointer forwards move and click with validated defaults and rejects write-like extras', async () => {
+    const calls: unknown[] = [];
+    const base = fakeDeps();
+    const reg = new ToolRegistry(fakeDeps({
+      pointer: {
+        info: base.pointer.info,
+        move: async (x, y) => {
+          calls.push(['move', x, y]);
+          return { ok: true, action: 'move', x, y, clamped: false, displayId: '1', button: null, count: null, backend: 'test-backend', error: null, durationMs: 2 };
+        },
+        click: async (x, y, button, count) => {
+          calls.push(['click', x, y, button, count]);
+          return { ok: true, action: 'click', x, y, clamped: false, displayId: '1', button, count, backend: 'test-backend', error: null, durationMs: 3 };
+        },
+      },
+    }));
+    const moved = await reg.execute('pointer', JSON.stringify({ action: 'move', x: -40, y: 12 }), pointerArmed);
+    expect(moved.ok).toBe(true);
+    expect(moved.summary).toBe('move · -40,12');
+
+    const clicked = await reg.execute('pointer', JSON.stringify({ action: 'click', x: 300, y: 400, button: 'right', count: 2 }), pointerArmed);
+    expect(clicked.ok).toBe(true);
+    expect(JSON.parse(clicked.json)).toMatchObject({ action: 'click', button: 'right', count: 2, x: 300, y: 400, clamped: false });
+    expect(clicked.summary).toBe('click right ×2 · 300,400');
+
+    const defaulted = await reg.execute('pointer', JSON.stringify({ action: 'click', x: 5, y: 6 }), pointerArmed);
+    expect(defaulted.ok).toBe(true);
+    expect(defaulted.summary).toBe('click left · 5,6');
+
+    // The tool layer passes the edge coordinate through untouched; clamping to a
+    // real display is the pointer service's job (covered in pointer.test.ts).
+    const edge = await reg.execute('pointer', JSON.stringify({ action: 'move', x: 99999, y: 99999 }), pointerArmed);
+    expect(edge.ok).toBe(true);
+    expect(edge.summary).toBe('move · 99999,99999');
+
+    expect(calls).toEqual([
+      ['move', -40, 12],
+      ['click', 300, 400, 'right', 2],
+      ['click', 5, 6, 'left', 1],
+      ['move', 99999, 99999],
+    ]);
+  });
+
+  it('pointer rejects malformed coordinates, buttons and counts before touching the backend', async () => {
+    const base = fakeDeps();
+    let touched = 0;
+    const reg = new ToolRegistry(fakeDeps({
+      pointer: {
+        info: base.pointer.info,
+        move: async () => { touched++; throw new Error('should not run'); },
+        click: async () => { touched++; throw new Error('should not run'); },
+      },
+    }));
+    const bad = [
+      { action: 'teleport', x: 0, y: 0 },
+      { action: 'move', x: 1.5, y: 0 },
+      { action: 'move', x: '10', y: 0 },
+      { action: 'move', x: 0, y: 200000 },
+      { action: 'click', x: 0, y: 0, button: 'thumb' },
+      { action: 'click', x: 0, y: 0, count: 4 },
+      { action: 'click', x: 0, y: 0, count: 1.5 },
+      { action: 'click', x: 0, y: 0, shell: 'rm -rf' },
+    ];
+    for (const args of bad) {
+      const r = await reg.execute('pointer', JSON.stringify(args), pointerArmed);
+      expect(r.ok, JSON.stringify(args)).toBe(false);
+    }
+    expect(touched).toBe(0);
+    // Not JSON at all is still a clean, model-facing refusal.
+    const garbage = await reg.execute('pointer', 'not json', pointerArmed);
+    expect(garbage.ok).toBe(false);
+    expect(JSON.parse(garbage.json)).toMatchObject({ error: expect.stringContaining('not valid JSON') });
+  });
+
+  it('pointer reports a backend refusal verbatim and as a failure', async () => {
+    const base = fakeDeps();
+    const reg = new ToolRegistry(fakeDeps({
+      pointer: {
+        info: base.pointer.info,
+        move: async (x, y) => ({
+          ok: false, action: 'move', x, y, clamped: false, displayId: '', button: null, count: null,
+          backend: 'linux-xtest', error: 'Wayland session: global pointer injection is blocked', durationMs: 1,
+        }),
+        click: async () => { throw new Error('unused'); },
+      },
+    }));
+    const r = await reg.execute('pointer', JSON.stringify({ action: 'move', x: 1, y: 2 }), pointerArmed);
+    expect(r.ok).toBe(false);
+    expect(JSON.parse(r.json)).toMatchObject({ ok: false, error: 'Wayland session: global pointer injection is blocked' });
+    expect(r.summary).toContain('failed');
+    expect(r.summary).toContain('Wayland');
   });
 });
 
