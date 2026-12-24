@@ -161,11 +161,22 @@ function allow(ip) {
   return bucket.count <= RATE_LIMIT;
 }
 
+/**
+ * Which brain answers in the preview. `demoModel` is true only when replies
+ * come from the free, keyless public upstream (the default, rate-limited
+ * route) — a configured key or a custom URL is not a demo brain, and the chat
+ * UI says so honestly.
+ */
+export function previewBrain(env = process.env) {
+  const url = env.FAIRY_PREVIEW_LLM_URL?.trim() || DEFAULT_UPSTREAM;
+  const model = env.FAIRY_PREVIEW_MODEL?.trim() || DEFAULT_MODEL;
+  const key = env.FAIRY_PREVIEW_API_KEY?.trim() || '';
+  const demoModel = url === DEFAULT_UPSTREAM && key === '';
+  return { url, model, key, demoModel };
+}
+
 function upstreamConfig() {
-  const url = process.env.FAIRY_PREVIEW_LLM_URL?.trim() || DEFAULT_UPSTREAM;
-  const model = process.env.FAIRY_PREVIEW_MODEL?.trim() || DEFAULT_MODEL;
-  const key = process.env.FAIRY_PREVIEW_API_KEY?.trim() || '';
-  return { url, model, key };
+  return previewBrain(process.env);
 }
 
 
@@ -1003,11 +1014,13 @@ export function previewApiPlugin() {
         const url = new URL(req.url ?? '/', 'http://preview.local');
         try {
           if (url.pathname === '/health' && req.method === 'GET') {
-            const { model } = upstreamConfig();
+            const { model, demoModel } = upstreamConfig();
             return json(res, 200, {
               ok: process.env.FAIRY_PREVIEW_OFFLINE !== '1',
               mode: process.env.FAIRY_PREVIEW_OFFLINE === '1' ? 'offline' : 'live',
               model,
+              // True = the free keyless public model is answering (see previewBrain).
+              demoModel,
               chat: true,
               reverseGeo: true,
               web: true,

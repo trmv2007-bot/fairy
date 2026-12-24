@@ -655,6 +655,35 @@ html.f-cursor-view .f-scanlines { display: none; }
 }
 .f-demo-badge b { color: var(--f-warn); font-weight: 500; }
 
+/* ── Which brain is answering (v1.6.1) ─────────────────────────────────── */
+/* Shown only in the browser preview (demo / live / scripted); Electron shows
+   nothing because its route is Master's own. */
+.f-brain {
+  display: inline-flex; align-items: center; gap: 7px; margin-right: auto;
+  font-family: var(--f-mono); font-size: 8.5px; letter-spacing: 0.12em; text-transform: uppercase;
+  padding: 3px 8px; white-space: nowrap;
+  border: 1px solid var(--f-line-hot); color: var(--f-muted); background: rgba(4, 11, 23, 0.72);
+  clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
+}
+.f-brain b { font-weight: 600; }
+.f-brain span { color: var(--f-dim); letter-spacing: 0.06em; text-transform: none; font-size: 9px; }
+.f-brain[data-brain='demo'] { border-color: rgba(255, 180, 84, 0.6); background: rgba(40, 24, 4, 0.72); }
+.f-brain[data-brain='demo'] b { color: var(--f-warn); }
+.f-brain[data-brain='live'] { border-color: rgba(var(--f-cyan-rgb), 0.5); }
+.f-brain[data-brain='live'] b { color: var(--f-cyan); }
+.f-brain[data-brain='scripted'] b { color: var(--f-muted); }
+.f-msg-brain {
+  font-family: var(--f-mono); font-size: 8px; letter-spacing: 0.12em; text-transform: uppercase;
+  padding: 1px 6px; border: 1px solid var(--f-line); color: var(--f-dim);
+  clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px);
+}
+.f-msg-brain[data-brain='demo'] { color: var(--f-warn); border-color: rgba(255, 180, 84, 0.55); }
+.f-msg-brain[data-brain='live'] { color: var(--f-cyan); border-color: rgba(var(--f-cyan-rgb), 0.45); }
+@media (max-width: 560px) {
+  .f-log-head { flex-wrap: wrap; row-gap: 6px; }
+  .f-brain span { display: none; }
+}
+
 /* ── Scrollbars / responsive / reduced motion ──────────────────────────── */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }

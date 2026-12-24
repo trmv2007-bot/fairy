@@ -26,11 +26,13 @@ export function App(): React.ReactElement {
   const chat = useChat();
   const demo = document.documentElement.dataset.demo === 'true';
   const [demoMode, setDemoMode] = useState<string>(() => document.documentElement.dataset.demoMode ?? 'simulation');
+  const [demoModel, setDemoModel] = useState<boolean>(() => document.documentElement.dataset.demoModel === 'true');
   useEffect(() => {
     if (!demo) return;
     const onMode = (e: Event): void => {
-      const detail = (e as CustomEvent<{ mode?: string }>).detail;
+      const detail = (e as CustomEvent<{ mode?: string; demoModel?: boolean }>).detail;
       if (detail?.mode) setDemoMode(detail.mode);
+      if (detail?.demoModel !== undefined) setDemoModel(detail.demoModel === true);
     };
     window.addEventListener('fairy:demo-mode', onMode);
     return () => window.removeEventListener('fairy:demo-mode', onMode);
@@ -159,7 +161,9 @@ export function App(): React.ReactElement {
       {booted && !agreementSigned && <AgreementOverlay onSign={() => void onSignAgreement()} />}
       {demo && (
         <div className="f-demo-badge" role="note">
-          {demoMode === 'live' ? (
+          {demoMode === 'live' && demoModel ? (
+            <><b>DEMO MODEL</b> · browser preview · replies come from a free, keyless public model — not your provider</>
+          ) : demoMode === 'live' ? (
             <><b>PREVIEW LINK</b> · browser preview · replies come from a live model, grounded in your reported specs</>
           ) : (
             <><b>SIMULATION</b> · browser preview · replies are scripted; Electron is the real shell</>

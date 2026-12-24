@@ -3,6 +3,28 @@
 All notable changes to Fairy. Format loosely follows Keep a Changelog;
 version numbers are milestone tags, not semver promises.
 
+## [1.6.1] — "Demo model" label in chat — 2026-12-24
+
+### Added
+- The browser preview's chat now says which brain is answering. A pill in the
+  Transmission log header reads **DEMO MODEL · free public model** while the
+  keyless public upstream replies, **LIVE MODEL · <name>** when the preview was
+  started with a key or a custom upstream, and **SCRIPTED DEMO · no model** when
+  no dev bridge is present. Every Fairy turn in the preview also carries a small
+  `demo model` / `live model` / `scripted` tag in its meta line. The packaged
+  Electron app shows none of these (its route is Master's own).
+- `/api/health` now reports `demoModel` (via the new exported `previewBrain`),
+  true only when the default keyless upstream is in use; the demo bridge stores
+  it on `<html data-demo-model>` and the App badge now reads "DEMO MODEL · free,
+  keyless public model — not your provider" in that state.
+- `src/desktop/ui/brain.ts`: `readBrain`, `brainLabel`, `brainDetail`,
+  `brainTag`, `useBrain` — one hook reading the demo bridge's attributes and
+  `fairy:demo-mode` events.
+- 11 new tests (`tests/unit/brain-label.test.tsx`): brain detection for
+  default/keyed/custom/no-key upstreams, label mapping, static renders for all
+  four states, live switching on the `fairy:demo-mode` event, and the empty
+  states.
+
 ## [1.6.0] — The visible cursor (desktop pointer control) — 2026-12-24
 
 ### Added

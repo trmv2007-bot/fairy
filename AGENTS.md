@@ -166,3 +166,22 @@ Working notes: decisions, traps, and what is verified.
   PowerShell shim and the JXA script on real Windows/macOS, and the overlay's
   pixels (no display server in this workspace). Say so; never claim otherwise.
 - README now says 29 commands and 15 tools; keep in sync.
+
+---
+
+## v1.6.1 — "demo model" label in chat (2026-12)
+- `server/preview-api.mjs` exports `previewBrain(env)`: `demoModel` is true only
+  when the default keyless public upstream is used (no `FAIRY_PREVIEW_API_KEY`,
+  default URL). `/api/health` returns `demoModel`; keep `preview-api.d.mts` in
+  sync (it is hand-written).
+- `src/desktop/ui/brain.ts` is the single source of the label: `useBrain()` reads
+  `<html data-demo-mode / data-demo-model / data-demo-model-name>` (written by
+  `demo-bridge.ts` `setMode`) and listens for `fairy:demo-mode`. Kinds: `demo`
+  (DEMO MODEL · free public model), `live` (LIVE MODEL · name), `scripted`
+  (SCRIPTED DEMO · no model), `app` (Electron: no label at all).
+- Chat shows the pill in `.f-log-head` and a `.f-msg-brain` tag on each Fairy
+  turn (never on Master's). App's bottom badge says DEMO MODEL too in demo mode.
+- Traps: `Chat` calls `scrollIntoView` in an effect — jsdom needs a stub in
+  tests that mount with createRoot. The Vite dev root is `src/desktop/ui`, so
+  modules are served at `/Chat.tsx`, not `/src/desktop/ui/Chat.tsx` (the latter
+  returns index.html with 200 — don't mistake that for the transform).

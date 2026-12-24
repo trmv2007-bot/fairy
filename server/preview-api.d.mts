@@ -34,6 +34,14 @@ export function buildSystemPrompt(context: PreviewContext | undefined): string;
 
 export function needsLiveSearch(text: string): boolean;
 
+/** Which brain answers in the preview; `demoModel` is true only for the free keyless public upstream. */
+export function previewBrain(env?: Record<string, string | undefined>): {
+  url: string;
+  model: string;
+  key: string;
+  demoModel: boolean;
+};
+
 export function executeWebTool(name: string, rawArgs: unknown): Promise<string>;
 
 export function assertPublicUrl(raw: string): URL;

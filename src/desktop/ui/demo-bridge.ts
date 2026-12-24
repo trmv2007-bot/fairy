@@ -77,14 +77,21 @@ export function installDemoBridge(): void {
 
   // Preview link state. 'simulation' = scripted replies, 'live' = a real model
   // reached through the dev-only /api route. The page labels which one it is.
+  // `demo` marks the free keyless public model so the chat can say so plainly
+  // (see ui/brain.ts — the chat reads these attributes, not this module).
   type PreviewMode = 'simulation' | 'live';
   let mode: PreviewMode = 'simulation';
   let liveModel = '';
-  const setMode = (next: PreviewMode, model = ''): void => {
+  let demoModel = false;
+  const setMode = (next: PreviewMode, model = '', demo = false): void => {
     mode = next;
     liveModel = model;
-    document.documentElement.dataset.demoMode = next;
-    window.dispatchEvent(new CustomEvent('fairy:demo-mode', { detail: { mode: next, model } }));
+    demoModel = demo;
+    const root = document.documentElement.dataset;
+    root.demoMode = next;
+    root.demoModel = next === 'live' && demo ? 'true' : 'false';
+    root.demoModelName = next === 'live' ? model : '';
+    window.dispatchEvent(new CustomEvent('fairy:demo-mode', { detail: { mode: next, model, demoModel: next === 'live' && demo } }));
   };
   setMode('simulation');
 
@@ -231,7 +238,7 @@ export function installDemoBridge(): void {
       const res = await fetch('/api/health', {
         ...(healthSignal !== null ? { signal: healthSignal } : {}),
       });
-      const health = await res.json() as { ok?: boolean; mode?: string; model?: string };
+      const health = await res.json() as { ok?: boolean; mode?: string; model?: string; demoModel?: boolean };
       if (!res.ok || health.ok !== true || health.mode !== 'live') return;
       const provider: ProviderWire = {
         endpointId: PREVIEW_PROVIDER_ID,
@@ -244,7 +251,7 @@ export function installDemoBridge(): void {
         model: health.model ?? 'preview',
       };
       config = { ...config, cloudProviders: [provider], activeProviderIds: [PREVIEW_PROVIDER_ID] };
-      setMode('live', health.model ?? 'preview');
+      setMode('live', health.model ?? 'preview', health.demoModel === true);
     } catch {
       // No dev server (or /api disabled): remain an honest simulation.
     }

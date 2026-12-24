@@ -180,7 +180,11 @@ npm run dev:ui -- --port 3000 --host 0.0.0.0
 ```
 
 The dev bridge exposes `/api/health`, `/api/chat`, `/api/search`, `/api/fetch`
-and `/api/geo/reverse` **only** while Vite serves the app. It is not present in
+and `/api/geo/reverse` **only** while Vite serves the app. While the free
+keyless public model is the one answering, the chat header reads **DEMO MODEL**
+and each Fairy turn is tagged `demo model`; a preview started with
+`FAIRY_PREVIEW_API_KEY` or a custom upstream reads **LIVE MODEL**, and without
+the dev bridge it reads **SCRIPTED DEMO**. The packaged app shows no such label. It is not present in
 a packaged build. Without `FAIRY_PREVIEW_API_KEY` it uses a keyless upstream that
 allows roughly one reply every 45 seconds and performs a single pre-flight
 search instead of a multi-round tool loop; set the key to get the full loop.
@@ -200,7 +204,7 @@ npm run test:native   # .NET 8 broker suite
 npm run test:e2e      # Playwright + Electron (Linux CI: xvfb-run -a)
 ```
 
-Current: 38 unit files, 4 integration files and 1 security file — 385 tests
+Current: 39 unit files, 4 integration files and 1 security file — 396 tests
 passing, 2 skipped pending a Windows host. The e2e suite drives a local mock LLM, so no
 network and no real key are needed. Native tests cover policy approvals,
 path-jail escapes, egress provenance, recovery and the upgrade gate.

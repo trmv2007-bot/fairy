@@ -4,6 +4,7 @@
 // v0.6 contracts. The composer lives in the console shell (one textarea).
 import React, { useEffect, useRef, useState } from 'react';
 import type { ChatController } from './use-chat.js';
+import { brainDetail, brainLabel, brainTag, useBrain } from './brain.js';
 
 export interface ChatProps {
   chat: ChatController;
@@ -44,6 +45,12 @@ function fmtWhen(ts: number): string {
 
 export function Chat({ chat, hasProvider, onOpenProviders, onSuggestion }: ChatProps): React.ReactElement {
   const { messages, streaming, error, tools } = chat;
+  // Which brain answers here (v1.6.1): the browser preview labels itself so
+  // nobody mistakes the free demo model for their own provider. Electron shows
+  // no label — its route is Master's own.
+  const brain = useBrain();
+  const label = brainLabel(brain.kind);
+  const tag = brainTag(brain);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -64,6 +71,20 @@ export function Chat({ chat, hasProvider, onOpenProviders, onSuggestion }: ChatP
     <div className="f-log">
       <div className="f-log-head">
         <h3>Transmission log</h3>
+        {label !== null && (
+          <div
+            className="f-brain"
+            data-brain={brain.kind}
+            role="note"
+            aria-label={`${label} — ${brainDetail(brain.kind)}`}
+            title={brainDetail(brain.kind)}
+          >
+            <b>{label}</b>
+            {brain.kind === 'demo' && <span>free public model</span>}
+            {brain.kind === 'live' && brain.model !== '' && <span>{brain.model}</span>}
+            {brain.kind === 'scripted' && <span>no model</span>}
+          </div>
+        )}
         <div className="f-log-tools">
           {chat.voiceSupported && (
             <button
@@ -183,7 +204,11 @@ export function Chat({ chat, hasProvider, onOpenProviders, onSuggestion }: ChatP
               <>
                 <span className="f-msg-sigil" aria-hidden="true" />
                 <div className="f-msg-main">
-                  <div className="f-msg-meta"><b>Fairy</b><time>{fmtWhen(Date.now())} · H.D.D.</time></div>
+                  <div className="f-msg-meta">
+                    <b>Fairy</b>
+                    <time>{fmtWhen(Date.now())} · H.D.D.</time>
+                    {tag !== '' && <span className="f-msg-brain" data-brain={brain.kind}>{tag}</span>}
+                  </div>
                   <div className="f-msg-body">
                     {m.content}
                     {caretInBubble && m.id === last?.id && <span className="f-caret" aria-hidden="true" />}
