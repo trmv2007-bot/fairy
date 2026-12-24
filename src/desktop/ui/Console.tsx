@@ -13,11 +13,11 @@ import { SettingsPanel } from '../settings-ui.js';
 import { THEMES, ACCENTS, type ThemeId, type AccentId } from './appearance.js';
 import { STATE_LABELS } from './Orb.js';
 import {
-  COMMANDS, HANDS, WEB_HANDS, categoryLabel, commandPrompt, matchCommands, needsDesktop,
+  COMMANDS, HANDS, WEB_HANDS, HAND_GATES, categoryLabel, commandPrompt, matchCommands, needsDesktop,
   parseCommand, sectionFor, usageLine, type CommandSpec, type LocalAction,
 } from './commands.js';
 import { addFact, forgetFacts, loadMemory, loadTranscript } from './preview-memory.js';
-import type { SaveProviderPayload, PersistedConfigWire, SystemSnapshot } from '../bridge.js';
+import type { OsGateKey, SaveProviderPayload, PersistedConfigWire, SystemSnapshot } from '../bridge.js';
 import type { ChatController } from './use-chat.js';
 import type { ConsoleSection, OrbState } from './types.js';
 
@@ -38,6 +38,8 @@ export interface ConsoleProps {
   onTogglePoolMember: (id: string) => void;
   onToggleCommandExecution: (enabled: boolean) => void;
   onTogglePointerControl: (enabled: boolean) => void;
+  onToggleOsGate?: (gate: OsGateKey, enabled: boolean) => void;
+  onToggleLaunchAtLogin?: (enabled: boolean) => void;
   onToggleFloatingOrb: (enabled: boolean) => void;
   onSuspend: () => void;
   onResume: () => void;
@@ -58,6 +60,30 @@ const TABS: { id: ConsoleSection; label: string; code: string; hint: string }[] 
 
 const rowStyle: React.CSSProperties = { marginBottom: 6 };
 
+// v1.7 OS gates: one row per capability, one journalled switch each.
+const OS_GATES: { gate: OsGateKey; id: string; label: string; detail: string }[] = [
+  {
+    gate: 'allowKeyboardControl', id: 'keyboard-control', label: 'Keyboard control',
+    detail: 'type text and press key combos in the focused window — Windows/macOS full Unicode, Linux X11 printable ASCII',
+  },
+  {
+    gate: 'allowClipboardControl', id: 'clipboard-control', label: 'Clipboard access',
+    detail: 'read or replace clipboard text — clipboard contents may be sensitive',
+  },
+  {
+    gate: 'allowWindowControl', id: 'window-control', label: 'Window control',
+    detail: 'focus, minimize, maximize or restore a window by title/process; macOS asks for Accessibility',
+  },
+  {
+    gate: 'allowFileWrite', id: 'file-write', label: 'File writing',
+    detail: 'write or append UTF-8 text under home — overwrite needs overwrite:true, credential paths refused',
+  },
+  {
+    gate: 'allowScreenCapture', id: 'screen-capture', label: 'Screen capture',
+    detail: 'save the primary display as PNG under home/Fairy/screenshots — pixels stay local',
+  },
+];
+
 function EmptyState({ onOpenProviders }: { onOpenProviders: () => void }): React.ReactElement {
   return (
     <div className="f-empty">
@@ -74,8 +100,8 @@ export function Console(props: ConsoleProps): React.ReactElement {
   const {
     section, onSection, onClose, state, config, brokerOnline, chat, hasProvider,
     onOpenProviders, saving, notice, onSaveProvider, onDeleteProvider, onTogglePoolMember,
-    onToggleCommandExecution, onTogglePointerControl, onToggleFloatingOrb, onSuspend, onResume, theme, accent,
-    onTheme, onAccent,
+    onToggleCommandExecution, onTogglePointerControl, onToggleOsGate, onToggleLaunchAtLogin, onToggleFloatingOrb,
+    onSuspend, onResume, theme, accent, onTheme, onAccent,
   } = props;
   const [cmd, setCmd] = useState('');
   const [browserUrl, setBrowserUrl] = useState('');
@@ -573,6 +599,30 @@ export function Console(props: ConsoleProps): React.ReactElement {
                   {config?.allowPointerControl === true ? 'ARMED' : 'disarmed'}
                 </strong>
               </div>
+              {OS_GATES.map(g => {
+                const armed = config?.[g.gate] === true;
+                return (
+                  <div className="f-row" style={{ ...rowStyle, cursor: 'pointer' }} key={g.gate}>
+                    <label htmlFor={g.id} style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer' }}>
+                      <input
+                        id={g.id}
+                        type="checkbox"
+                        checked={armed}
+                        disabled={onToggleOsGate === undefined}
+                        onChange={e => onToggleOsGate?.(g.gate, e.target.checked)}
+                      />
+                      <span>
+                        <strong>{g.label}</strong>
+                        <br />
+                        <span style={{ color: 'var(--f-muted)', fontSize: 11 }}>{g.detail}</span>
+                      </span>
+                    </label>
+                    <strong style={{ color: armed ? 'var(--f-warn)' : 'var(--f-dim)' }}>
+                      {armed ? 'ARMED' : 'disarmed'}
+                    </strong>
+                  </div>
+                );
+              })}
               <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
                 <button type="button" className="f-btn" onClick={onSuspend}>Suspend operations</button>
                 <button type="button" className="f-btn" onClick={onResume}>Resume</button>
@@ -594,6 +644,23 @@ export function Console(props: ConsoleProps): React.ReactElement {
                   </span>
                 </label>
                 <strong style={{ color: config?.floatingOrb === true ? 'var(--f-cyan)' : 'var(--f-dim)' }}>{config?.floatingOrb === true ? 'on' : 'off'}</strong>
+              </div>
+              <div className="f-row" style={{ ...rowStyle, cursor: 'pointer' }}>
+                <label htmlFor="launch-at-login" style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer' }}>
+                  <input
+                    id="launch-at-login"
+                    type="checkbox"
+                    checked={config?.launchAtLogin === true}
+                    disabled={onToggleLaunchAtLogin === undefined}
+                    onChange={e => onToggleLaunchAtLogin?.(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Start with system</strong>
+                    <br />
+                    <span style={{ color: 'var(--f-muted)', fontSize: 11 }}>real OS login item on Windows/macOS · XDG autostart entry on Linux · verified by reading it back</span>
+                  </span>
+                </label>
+                <strong style={{ color: config?.launchAtLogin === true ? 'var(--f-cyan)' : 'var(--f-dim)' }}>{config?.launchAtLogin === true ? 'on' : 'off'}</strong>
               </div>
               <p className="f-label" style={{ margin: '4px 0 0' }}>Tray icon · always available · Ctrl/Cmd+Shift+F summons the console</p>
 
@@ -637,11 +704,8 @@ export function Console(props: ConsoleProps): React.ReactElement {
               </p>
               {[...HANDS, ...WEB_HANDS].map(hand => {
                 const web = WEB_HANDS.some(h => h.tool === hand.tool);
-                const armed = hand.tool === 'command_run'
-                  ? config?.allowCommandExecution === true
-                  : hand.tool === 'pointer'
-                    ? config?.allowPointerControl === true
-                    : true;
+                const gate = HAND_GATES[hand.tool];
+                const armed = gate === undefined ? true : config?.[gate] === true;
                 const live = web || (!previewShell && armed);
                 const blocked = hand.broker === true && !brokerOnline;
                 return (

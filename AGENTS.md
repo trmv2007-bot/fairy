@@ -185,3 +185,24 @@ Working notes: decisions, traps, and what is verified.
   tests that mount with createRoot. The Vite dev root is `src/desktop/ui`, so
   modules are served at `/Chat.tsx`, not `/src/desktop/ui/Chat.tsx` (the latter
   returns index.html with 200 — don't mistake that for the transform).
+
+## v1.7 OS hands and body (2026-12-24)
+- New tools: `key_inject`, `clipboard`, `window_control`, `fs_write_text`,
+  `screenshot` (registry now 20). `ToolExecContext` has seven gates; each
+  executor checks its own gate first, rejects unknown args, then validates.
+- Gates: `allowKeyboardControl`, `allowClipboardControl`, `allowWindowControl`,
+  `allowFileWrite`, `allowScreenCapture` (plus `launchAtLogin`) live in
+  `FairyConfig`/`PersistedConfigWire`; one journalled IPC
+  `settings:setOsGate` `{gate, enabled}` flips them. Tray changes broadcast
+  `settings:changed` (`window.fairy.settings.onChanged`).
+- Backends live in `src/desktop/os/backend.ts` (keyboard + window, same
+  pattern as the pointer); autostart in `src/desktop/autostart.ts` (Electron
+  login item on win32/darwin, XDG entry on linux, always read back). Never
+  claim success without the readback.
+- Tool-result JSON is capped at 6000 chars: any tool that returns user text
+  (see `clipboard` read) must trim the text so the serialized envelope stays
+  valid JSON, not rely on the cap.
+- Electron 40's `clipboard.readText()/writeText()` return promises — await
+  them.
+- `readAutostart` distinguishes ENOENT (clean off) from EACCES/ENOTDIR/non-file
+  (honest ok:false); keep that when touching autostart.

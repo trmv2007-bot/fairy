@@ -6,7 +6,15 @@ import { Boot } from './Boot.js';
 import { AgreementOverlay } from './Agreement.js';
 import { useChat } from './use-chat.js';
 import { readStoredTheme, readStoredAccent, storeTheme, storeAccent, type ThemeId, type AccentId } from './appearance.js';
-import type { SaveProviderPayload, PersistedConfigWire } from '../bridge.js';
+import type { OsGateKey, SaveProviderPayload, PersistedConfigWire } from '../bridge.js';
+
+const OS_GATE_LABELS: Record<OsGateKey, string> = {
+  allowKeyboardControl: 'Keyboard control',
+  allowClipboardControl: 'Clipboard access',
+  allowWindowControl: 'Window control',
+  allowFileWrite: 'File writing',
+  allowScreenCapture: 'Screen capture',
+};
 import type { ConsoleSection, OrbState } from './types.js';
 
 const RUNTIME_STATES: OrbState[] = ['idle', 'thinking', 'working', 'error', 'paused'];
@@ -51,7 +59,8 @@ export function App(): React.ReactElement {
       setState(RUNTIME_STATES.includes(e.state as OrbState) ? (e.state as OrbState) : 'idle');
     });
     const offBroker = window.fairy.chat.onBrokerState(e => setBrokerOnline(e.online));
-    return () => { offState(); offBroker(); };
+    const offSettings = window.fairy.settings.onChanged?.(cfg => setConfig(cfg));
+    return () => { offState(); offBroker(); offSettings?.(); };
   }, []);
 
   const hasProvider = (config?.cloudProviders.length ?? 0) > 0;
@@ -86,6 +95,41 @@ export function App(): React.ReactElement {
         : (res.error ?? 'toggle failed'));
     } catch (err) {
       setNotice(`toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, []);
+
+  const onToggleOsGate = useCallback(async (gate: OsGateKey, enabled: boolean) => {
+    const setter = window.fairy.settings.setOsGate;
+    if (setter === undefined) {
+      setNotice('This OS gate is not available in the current shell.');
+      return;
+    }
+    try {
+      const res = await setter(gate, enabled);
+      if (res.config) setConfig(res.config);
+      const label = OS_GATE_LABELS[gate];
+      setNotice(res.ok
+        ? (enabled ? `${label} armed — the gate is checked before every call` : `${label} disarmed`)
+        : (res.error ?? 'toggle failed'));
+    } catch (err) {
+      setNotice(`toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, []);
+
+  const onToggleLaunchAtLogin = useCallback(async (enabled: boolean) => {
+    const setter = window.fairy.settings.setLaunchAtLogin;
+    if (setter === undefined) {
+      setNotice('Start with system is not available in the current shell.');
+      return;
+    }
+    try {
+      const res = await setter(enabled);
+      if (res.config) setConfig(res.config);
+      setNotice(res.ok
+        ? (enabled ? 'Start with system enabled — verified with the OS' : 'Start with system disabled')
+        : (res.error ?? 'launch-at-login change failed'));
+    } catch (err) {
+      setNotice(`launch-at-login change failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, []);
 
@@ -197,6 +241,8 @@ export function App(): React.ReactElement {
           onTogglePoolMember={(id) => void onTogglePoolMember(id)}
           onToggleCommandExecution={(enabled) => void onToggleCommandExecution(enabled)}
           onTogglePointerControl={(enabled) => void onTogglePointerControl(enabled)}
+          onToggleOsGate={(gate, enabled) => void onToggleOsGate(gate, enabled)}
+          onToggleLaunchAtLogin={(enabled) => void onToggleLaunchAtLogin(enabled)}
           onToggleFloatingOrb={(enabled) => void onToggleFloatingOrb(enabled)}
           onSuspend={() => setState('paused')}
           onResume={() => setState('idle')}

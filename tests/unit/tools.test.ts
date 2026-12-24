@@ -12,6 +12,7 @@ import {
   type ToolExecContext,
 } from '../../src/system/tools.js';
 import type { PointerActionOutcome, PointerButton, PointerInfo } from '../../src/system/pointer.js';
+import type { OsActionResult, OsAvailability, ClipboardReadResult, ScreenCaptureOutcome, WindowControlOutcome, WindowControlRequest } from '../../src/system/os-control.js';
 
 let root = '';
 
@@ -61,28 +62,57 @@ function fakeDeps(over: Partial<SystemDeps> = {}): SystemDeps {
         ok: true, action: 'click', x, y, clamped: false, displayId: '1', button, count, backend: 'test-backend', error: null, durationMs: 1,
       }),
     },
+    keyboard: {
+      type: async (_text: string): Promise<OsActionResult> => ({ ok: true, backend: 'test-keyboard', error: null }),
+      press: async (_combo): Promise<OsActionResult> => ({ ok: true, backend: 'test-keyboard', error: null }),
+    },
+    clipboard: {
+      read: async (): Promise<ClipboardReadResult> => ({ ok: true, text: 'clip', error: null }),
+      write: async (_text: string): Promise<OsActionResult> => ({ ok: true, backend: 'test-clipboard', error: null }),
+    },
+    windows: {
+      control: async (req: WindowControlRequest): Promise<WindowControlOutcome> => ({
+        ok: true, backend: 'test-windows', error: null, action: req.action,
+        matchedTitle: 'Stub Window', matchedProcess: 'stub',
+      }),
+    },
+    screenCapture: {
+      capture: async (): Promise<ScreenCaptureOutcome> => ({
+        ok: true, pngBase64: Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64'),
+        width: 640, height: 360, sourceName: 'Stub Screen', error: null,
+      }),
+    },
     ...over,
   };
 }
 
-/** Command gate closed, pointer gate closed. */
-const noGate: ToolExecContext = { allowCommandExecution: false, allowPointerControl: false };
-/** Command gate armed; pointer gate still closed (the v1.5 default). */
-const armed: ToolExecContext = { allowCommandExecution: true, allowPointerControl: false };
+/** Every gate closed (the default state after install). */
+const noGate: ToolExecContext = {
+  allowCommandExecution: false, allowPointerControl: false,
+  allowKeyboardControl: false, allowClipboardControl: false, allowWindowControl: false,
+  allowFileWrite: false, allowScreenCapture: false,
+};
+/** Command gate armed; every other gate closed (the v1.6 default). */
+const armed: ToolExecContext = { ...noGate, allowCommandExecution: true };
 /** Pointer gate armed; command gate closed. */
-const pointerArmed: ToolExecContext = { allowCommandExecution: false, allowPointerControl: true };
+const pointerArmed: ToolExecContext = { ...noGate, allowPointerControl: true };
+/** Just the named v1.7 gate armed (for the independence tests). */
+function onlyGate(gate: keyof ToolExecContext): ToolExecContext {
+  return { ...noGate, [gate]: true };
+}
 
 describe('ToolRegistry specs', () => {
-  it('exposes fifteen tools with JSON-serializable OpenAI declarations', () => {
+  it('exposes twenty tools with JSON-serializable OpenAI declarations', () => {
     const reg = new ToolRegistry(fakeDeps());
     const specs = reg.specs();
     expect(specs.map(s => s.name).sort()).toEqual([
-      'command_run', 'fs_read_text', 'fs_search', 'net_diagnostics',
-      'pointer', 'power_status', 'reminder', 'research', 'screen_info', 'shell_open',
-      'system_info', 'task', 'web_fetch', 'web_search', 'window_list',
+      'clipboard', 'command_run', 'fs_read_text', 'fs_search', 'fs_write_text',
+      'key_inject', 'net_diagnostics', 'pointer', 'power_status', 'reminder', 'research',
+      'screen_info', 'screenshot', 'shell_open', 'system_info', 'task', 'web_fetch',
+      'web_search', 'window_control', 'window_list',
     ]);
     const decl = reg.declarations();
-    expect(decl.length).toBe(15);
+    expect(decl.length).toBe(20);
     for (const d of decl) {
       expect(d.type).toBe('function');
       expect(d.function.name.length).toBeGreaterThan(0);
@@ -97,8 +127,13 @@ describe('ToolRegistry specs', () => {
     const reg = new ToolRegistry(fakeDeps());
     const acts = reg.specs().filter(s => s.risk === 'act').map(s => s.name);
     // reminder is act-risk: it writes durable state even though it is harmless.
-    // pointer is act-risk: it drives the real mouse. screen_info stays read-only.
-    expect(acts.sort()).toEqual(['command_run', 'pointer', 'reminder', 'shell_open', 'task']);
+    // pointer is act-risk: it drives the real mouse. The v1.7 OS hands (keyboard,
+    // clipboard, window control, file writing, screenshots) all change the real
+    // machine, so they are act-risk too. screen_info stays read-only.
+    expect(acts.sort()).toEqual([
+      'clipboard', 'command_run', 'fs_write_text', 'key_inject', 'pointer',
+      'reminder', 'screenshot', 'shell_open', 'task', 'window_control',
+    ]);
     expect(reg.specs().find(s => s.name === 'screen_info')?.risk).toBe('read');
   });
 });

@@ -146,6 +146,73 @@ describe('allowPointerControl (pointer gate, v1.6)', () => {
   });
 });
 
+describe('v1.7 OS control gates and launchAtLogin', () => {
+  const gates = [
+    'allowKeyboardControl',
+    'allowClipboardControl',
+    'allowWindowControl',
+    'allowFileWrite',
+    'allowScreenCapture',
+    'launchAtLogin',
+  ] as const;
+
+  it('default to not-true and only activate on an explicit true', () => {
+    const bare = loadConfig({});
+    for (const g of gates) {
+      expect(bare[g] === undefined || bare[g] === false, g).toBe(true);
+      expect(loadConfig({ [g]: true })[g], g).toBe(true);
+    }
+    for (const g of gates) {
+      for (const junk of ['yes', 1, 'true', {}, [], null]) {
+        const cfg = loadConfig({ [g]: junk });
+        expect(cfg[g] === undefined || cfg[g] === false, `${g}=${JSON.stringify(junk)}`).toBe(true);
+      }
+    }
+  });
+
+  it('each gate stays independent of the others', () => {
+    for (const g of gates) {
+      const cfg = loadConfig({ [g]: true });
+      for (const other of gates) {
+        if (other === g) expect(cfg[other], other).toBe(true);
+        else expect(cfg[other] === undefined || cfg[other] === false, `${g} leaked into ${other}`).toBe(true);
+      }
+    }
+  });
+
+  it('sanitizes junk away alongside a valid gate without dropping the valid one', () => {
+    const cfg = loadConfig({
+      allowKeyboardControl: true,
+      allowClipboardControl: 'yes',
+      allowWindowControl: 1,
+      allowFileWrite: true,
+      allowScreenCapture: 'true',
+      launchAtLogin: 1,
+    });
+    expect(cfg.allowKeyboardControl).toBe(true);
+    expect(cfg.allowFileWrite).toBe(true);
+    expect(cfg.allowClipboardControl).toBeUndefined();
+    expect(cfg.allowWindowControl).toBeUndefined();
+    expect(cfg.allowScreenCapture).toBeUndefined();
+    expect(cfg.launchAtLogin).toBeUndefined();
+  });
+
+  it('round-trips every gate through persistence (off -> on -> off)', () => {
+    for (const g of gates) {
+      const store = new SettingsStore(join(tmpdir(), `fairy-gate-${g}-${randomUUID()}.json`));
+      expect(store.load()[g] === undefined || store.load()[g] === false, g).toBe(true);
+      const on = store.load();
+      on[g] = true;
+      store.save(on);
+      expect(store.load()[g], g).toBe(true);
+      const off = store.load();
+      delete off[g];
+      store.save(off);
+      expect(store.load()[g] === undefined || store.load()[g] === false, g).toBe(true);
+    }
+  });
+});
+
 describe('sanitizeConfigForPersist', () => {
   it('recursively strips secret-shaped fields at any depth', () => {
     const dirty = {

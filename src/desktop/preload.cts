@@ -35,7 +35,10 @@ const bridge: FairyBridge = {
     acceptAgreement: () => ipcRenderer.invoke('settings:acceptAgreement'),
     setCommandExecution: (enabled: boolean) => ipcRenderer.invoke('settings:setCommandExecution', enabled),
     setPointerControl: (enabled: boolean) => ipcRenderer.invoke('settings:setPointerControl', enabled),
+    setOsGate: (gate, enabled: boolean) => ipcRenderer.invoke('settings:setOsGate', { gate, enabled }),
+    setLaunchAtLogin: (enabled: boolean) => ipcRenderer.invoke('settings:setLaunchAtLogin', enabled),
     setFloatingOrb: (enabled: boolean) => ipcRenderer.invoke('settings:setFloatingOrb', enabled),
+    onChanged: (cb) => subscribe<import('./bridge.js').PersistedConfigWire>('settings:changed', cb),
   },
   pointer: {
     onEffect: (cb: (e: PointerEffectEvent) => void) => subscribe<PointerEffectEvent>('pointer:fx', cb),

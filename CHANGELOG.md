@@ -3,6 +3,65 @@
 All notable changes to Fairy. Format loosely follows Keep a Changelog;
 version numbers are milestone tags, not semver promises.
 
+## [1.7.0] — Hands and body (OS-level agent) — 2026-12-24
+
+### Added
+- **Five OS hands**, each behind its own arm switch (all off by default, each
+  journalled as `settings.os-gate` on every flip, and each checked *before*
+  argument parsing or any backend call; a closed gate names the exact
+  Status-tab toggle and is never bypassed):
+  - `key_inject` (`allowKeyboardControl`) — `type` up to 2000 chars or `key`
+    with a parsed combo (`ctrl+shift+t`, `alt+tab`, `enter`, `plus`…; canonical
+    modifier order ctrl, alt, shift, meta).
+  - `clipboard` (`allowClipboardControl`) — `read` (flagged sensitive, trimmed
+    to fit the 6000-char tool-result budget as still-valid JSON) or `write` up
+    to 12000 chars.
+  - `window_control` (`allowWindowControl`) — `focus` / `minimize` /
+    `maximize` / `restore`, choosing a window by `titleContains` and/or
+    `process`; reports the matched title.
+  - `fs_write_text` (`allowFileWrite`) — `write` / `append` UTF-8 text (≤50000
+    chars) under the allowed roots; overwrite requires `overwrite:true`;
+    missing parents require `createDirs:true`; credential-like paths,
+    traversal, dangling symlinks and symlink escapes outside the roots are
+    refused.
+  - `screenshot` (`allowScreenCapture`) — captures the primary display via
+    Electron `desktopCapturer` and saves a real PNG under
+    `home/Fairy/screenshots/` (dir 0700, file 0600, exclusive create, PNG
+    signature checked, 25 MB cap).
+- `src/desktop/os/backend.ts`: native keyboard and window backends following
+  the pointer's pattern — Windows PowerShell (SendInput / user32 via embedded
+  base64, never raw interpolation), macOS osascript JXA (CGEvent) and System
+  Events, Linux on-demand compiled X11 helpers (XTest keyboard, Xlib window);
+  every route refuses honestly on Wayland / missing DISPLAY / missing
+  Accessibility or Screen Recording permission.
+- **Body**: launch at login (`launchAtLogin`, Status → "Start with system",
+  also in the tray). Windows/macOS use Electron's login item and verify by
+  reading `getLoginItemSettings()` back; Linux writes/removes the freedesktop
+  entry `~/.config/autostart/fairy.desktop` (or `$XDG_CONFIG_HOME`) and reads
+  it back; unreadable paths are reported as errors rather than "disabled".
+  Startup reconciles the stored flag with the real OS state. Tray menu now has
+  Open Fairy, a disabled hotkey hint, Floating orb, Start with system and
+  Quit; double-click toggles the panel; tray changes broadcast
+  `settings:changed` so the UI stays in sync.
+- UI: five gate checkboxes under the pointer switch (ids `keyboard-control`,
+  `clipboard-control`, `window-control`, `file-write`, `screen-capture`), a
+  `launch-at-login` checkbox, HANDS list grown to 20 with `HAND_GATES`, new
+  slash commands `/keys`, `/window`, `/write`, `/shot`, and a new `GATE.03`
+  stage card ("Seven switches, Master.") when only the pointer is armed.
+- Self-check now runs 16 checks: new `os.gates` (each v1.7 tool must refuse
+  with all gates closed), `keyboard.backend`, `windows.backend`,
+  `clipboard.backend`, `screenshot.backend`.
+- Tests: 4 new suites (`os-control`, `autostart`, `os-backend`, `tools-os`)
+  plus extended tools/chat-tools/commands/config/selftest suites — 43 files,
+  562 tests passing; typecheck and build clean.
+
+### Limitations (stated, not faked)
+- Backends are verified through command builders, compiled Linux helpers and a
+  fake process runner; they have not been executed on real Windows/macOS
+  desktops or against a live X server from this workspace.
+- Linux X11 keyboard typing is printable ASCII only; the Linux window helper
+  does not implement maximize (honest error).
+
 ## [1.6.1] — "Demo model" label in chat — 2026-12-24
 
 ### Added

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   COMMANDS,
   HANDS,
+  HAND_GATES,
   WEB_HANDS,
   categoryLabel,
   commandPrompt,
@@ -104,11 +105,17 @@ describe('command metadata', () => {
 
 describe('capability matrix', () => {
   it('lists every hand (OS, internet, reminder, research, tasks, pointer) with honest gating', () => {
-    expect(HANDS).toHaveLength(15);
+    expect(HANDS).toHaveLength(20);
     expect(HANDS.filter(h => WEB_HANDS.some(w => w.tool === h.tool))).toHaveLength(2);
     expect(HANDS.find(h => h.tool === 'reminder')?.effect).toBe('act');
     const gated = HANDS.filter(h => h.gated).map(h => h.tool);
-    expect(gated).toEqual(['command_run', 'pointer']);
+    expect(gated).toEqual([
+      'command_run', 'pointer', 'key_inject', 'clipboard', 'window_control', 'fs_write_text', 'screenshot',
+    ]);
+    for (const tool of ['key_inject', 'clipboard', 'window_control', 'fs_write_text', 'screenshot']) {
+      expect(HANDS.find(h => h.tool === tool)?.effect, tool).toBe('act');
+    }
+    expect(new Set(HANDS.map(h => h.tool)).size).toBe(HANDS.length);
     expect(HANDS.find(h => h.tool === 'window_list')?.broker).toBe(true);
     expect(HANDS.find(h => h.tool === 'screen_info')?.effect).toBe('read');
     expect(HANDS.find(h => h.tool === 'pointer')?.effect).toBe('act');
@@ -125,6 +132,58 @@ describe('capability matrix', () => {
     expect(prompt).toContain('screen_info');
     expect(prompt).toContain('click left 640 400');
     expect(commandPrompt(cursor!, '')).toContain('Do not click anything');
+  });
+
+  it('maps every gated hand to its own gate flag, and only gated hands', () => {
+    expect(Object.keys(HAND_GATES).sort()).toEqual([
+      'clipboard', 'command_run', 'fs_write_text', 'key_inject', 'pointer', 'screenshot', 'window_control',
+    ]);
+    expect(HAND_GATES).toEqual({
+      command_run: 'allowCommandExecution',
+      pointer: 'allowPointerControl',
+      key_inject: 'allowKeyboardControl',
+      clipboard: 'allowClipboardControl',
+      window_control: 'allowWindowControl',
+      fs_write_text: 'allowFileWrite',
+      screenshot: 'allowScreenCapture',
+    });
+    for (const hand of HANDS) {
+      if (hand.gated) expect(HAND_GATES[hand.tool], hand.tool).toBeDefined();
+      else expect(HAND_GATES[hand.tool], hand.tool).toBeUndefined();
+    }
+    const gateFlags = new Set(Object.values(HAND_GATES));
+    expect(gateFlags.size).toBe(7);
+  });
+
+  it('exposes /keys, /window, /write and /shot as gated Electron commands wired to the v1.7 tools', () => {
+    const cases = [
+      { name: 'keys', tool: 'key_inject', category: 'control', args: 'ctrl+s' },
+      { name: 'window', tool: 'window_control', category: 'control', args: 'focus Firefox' },
+      { name: 'write', tool: 'fs_write_text', category: 'files', args: 'notes.txt hello' },
+      { name: 'shot', tool: 'screenshot', category: 'control', args: '' },
+    ] as const;
+    for (const c of cases) {
+      const cmd = findCommand(c.name);
+      expect(cmd, c.name).not.toBeNull();
+      expect(cmd?.category, c.name).toBe(c.category);
+      expect(cmd?.effect, c.name).toBe('electron');
+      expect(cmd?.gated, c.name).toBe(true);
+      expect(needsDesktop(cmd!), c.name).toBe(true);
+
+      const parsed = parseCommand(`/${c.name}${c.args === '' ? '' : ` ${c.args}`}`);
+      expect(parsed?.command.name, c.name).toBe(c.name);
+      expect(parsed?.args, c.name).toBe(c.args);
+
+      const withArgs = commandPrompt(cmd!, c.args) ?? '';
+      expect(withArgs, c.name).toContain(c.tool);
+      if (c.args !== '') expect(withArgs, c.name).toContain(c.args);
+
+      const bare = commandPrompt(cmd!, '') ?? '';
+      expect(bare, c.name).toContain(c.tool);
+      // /keys, /window and /write have no safe default action: with no args
+      // the prompt must ask the user what they want instead of guessing.
+      if (c.name !== 'shot') expect(bare, c.name).toMatch(/\bAsk me\b/);
+    }
   });
 
   it('only advertises tools that the command harness references', () => {

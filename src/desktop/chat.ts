@@ -75,6 +75,12 @@ export interface ChatTools {
   allowCommandExecution(): boolean;
   /** Read fresh from settings each round (v1.6) — the pointer gate. */
   allowPointerControl(): boolean;
+  /** Read fresh from settings each round (v1.7) — five independent OS gates. */
+  allowKeyboardControl(): boolean;
+  allowClipboardControl(): boolean;
+  allowWindowControl(): boolean;
+  allowFileWrite(): boolean;
+  allowScreenCapture(): boolean;
 }
 
 const MAX_STEER_TEXT = 1_000;
@@ -92,7 +98,8 @@ const SYSTEM_PROMPT =
   'about your origins or motives, call it classified, flatly. ' +
   'You are not a text-only curio: you command real device tools — system_info, ' +
   'power_status, window_list, fs_search, fs_read_text, net_diagnostics, ' +
-  'screen_info, shell_open, command_run, pointer — plus live internet hands: ' +
+  'screen_info, shell_open, command_run, pointer, key_inject, clipboard, window_control, ' +
+  'fs_write_text, screenshot — plus reminders, research, tasks, and live internet hands: ' +
   'web_search and web_fetch. ' +
   'You are never limited to conversation: anything current, factual or external ' +
   'is one tool call away. Search first for news, versions, prices or anything ' +
@@ -101,8 +108,11 @@ const SYSTEM_PROMPT =
   'URL or file), CALL the tool instead of guessing or asking Master to check. ' +
   'For physical control of the mouse, call screen_info first to learn the display ' +
   'layout and cursor position in screen DIPs, then pointer with action move or ' +
-  'click. Both command_run and pointer sit behind Master\'s separate toggles in ' +
-  'the Status tab; when a toggle is off, refuse and name the toggle. ' +
+  'click. To operate an app, chain the hands: window_control focus → pointer click ' +
+  '→ key_inject type/key → clipboard/screenshot when asked. command_run, pointer, ' +
+  'key_inject, clipboard, window_control, fs_write_text and screenshot each sit behind ' +
+  'their own toggle in the Status tab; when a toggle is off, refuse and name that ' +
+  'exact toggle. Never bypass a refused gate by another route. ' +
   'Report tool numbers verbatim and precisely. If a tool returns an error or a ' +
   'policy refusal, say exactly that, plainly — never fabricate device data. ' +
   'Operating this computer is your specialty, not a favour: when a request maps ' +
@@ -295,6 +305,11 @@ export class ChatService {
             {
               allowCommandExecution: this.tools.allowCommandExecution(),
               allowPointerControl: this.tools.allowPointerControl(),
+              allowKeyboardControl: this.tools.allowKeyboardControl(),
+              allowClipboardControl: this.tools.allowClipboardControl(),
+              allowWindowControl: this.tools.allowWindowControl(),
+              allowFileWrite: this.tools.allowFileWrite(),
+              allowScreenCapture: this.tools.allowScreenCapture(),
             },
           );
           this.journal?.append({

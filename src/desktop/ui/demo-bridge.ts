@@ -325,10 +325,21 @@ export function installDemoBridge(): void {
         error: 'Desktop pointer control needs the packaged Electron app; this browser preview has no OS access.',
         config: cloneConfig(),
       }),
+      setOsGate: async (gate, _enabled: boolean): Promise<SettingsResult> => ({
+        ok: false,
+        error: `This gate (${gate}) needs the packaged Electron app; the browser preview has no OS access.`,
+        config: cloneConfig(),
+      }),
+      setLaunchAtLogin: async (_enabled: boolean): Promise<SettingsResult> => ({
+        ok: false,
+        error: 'Start with system needs the packaged Electron app; the browser preview has no OS login item.',
+        config: cloneConfig(),
+      }),
       setFloatingOrb: async (enabled: boolean): Promise<SettingsResult> => {
         config = { ...config, floatingOrb: enabled };
         return { ok: true, config: cloneConfig() };
       },
+      onChanged: () => () => {},
     },
     pointer: {
       // The cursor overlay window exists only in Electron; nothing to subscribe to here.

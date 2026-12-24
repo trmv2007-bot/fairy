@@ -19,6 +19,14 @@ export interface FairyConfig {
   allowCommandExecution?: boolean;
   /** Master's explicit opt-in for the pointer tool (v1.6, default: off). */
   allowPointerControl?: boolean;
+  /** v1.7 OS control gates — each off by default and independent. */
+  allowKeyboardControl?: boolean;
+  allowClipboardControl?: boolean;
+  allowWindowControl?: boolean;
+  allowFileWrite?: boolean;
+  allowScreenCapture?: boolean;
+  /** Body (v1.7): start Fairy at OS login (default: off; real XDG entry on Linux). */
+  launchAtLogin?: boolean;
   /** Floating orb widget (v0.6): borderless always-on-top companion eye (default: off). */
   floatingOrb?: boolean;
 }
@@ -130,6 +138,12 @@ export function loadConfig(raw: unknown): FairyConfig {
     ...(r.floatingOrb === true ? { floatingOrb: true } : {}),
     ...(r.allowCommandExecution === true ? { allowCommandExecution: true } : {}),
     ...(r.allowPointerControl === true ? { allowPointerControl: true } : {}),
+    ...(r.allowKeyboardControl === true ? { allowKeyboardControl: true } : {}),
+    ...(r.allowClipboardControl === true ? { allowClipboardControl: true } : {}),
+    ...(r.allowWindowControl === true ? { allowWindowControl: true } : {}),
+    ...(r.allowFileWrite === true ? { allowFileWrite: true } : {}),
+    ...(r.allowScreenCapture === true ? { allowScreenCapture: true } : {}),
+    ...(r.launchAtLogin === true ? { launchAtLogin: true } : {}),
   };
   return cfg;
 }

@@ -24,8 +24,10 @@ isn't.
 |---|---|---|
 | OS hands: system info, power, windows, screen readout, file search/read, network diagnostics, open path/URL, guarded command run | Real | `src/system/tools.ts` |
 | Desktop cursor: real mouse move/click behind a second gate, marked by a visible click-through Fairy cursor | Real in Electron; native helpers unit-tested, see limits | `src/desktop/pointer/` |
+| OS hands: keyboard typing/key combos, clipboard, window focus/minimize/maximize/restore, guarded text file writing, primary-display PNG screenshots — five separate gates, off by default | Real in Electron; native helpers unit-tested, see limits | `src/system/tools.ts`, `src/desktop/os/` |
+| Body: tray presence (Open / hotkey hint / Floating orb / Start with system / Quit) and launch at login (Windows/macOS login item, Linux XDG autostart entry), verified by readback | Real in Electron | `src/desktop/autostart.ts`, `src/desktop/main.ts` |
 | Internet hands: live search, page fetch, URL guard | Real | `src/system/web.ts` |
-| Slash-command harness (29 commands) with capability matrix | Real | `src/desktop/ui/commands.ts` |
+| Slash-command harness (33 commands) with capability matrix | Real | `src/desktop/ui/commands.ts` |
 | Persistent transcript + facts (SQLite in Electron, localStorage in the preview) | Real | `src/storage/`, `src/desktop/ui/preview-memory.ts` |
 | Device specs and location, with provenance rather than guesses | Real | `src/system/location.ts`, `src/desktop/ui/environment.ts` |
 | Provider pool, key vault, failover, `doctor` | Real | `src/providers/`, `src/desktop/doctor.ts` |
@@ -53,7 +55,7 @@ desktop with `npm run build && npm run dev` and drop the images into
 
 ## What Fairy can do
 
-### Hands (fifteen registered tools)
+### Hands (twenty registered tools)
 
 | Tool | Risk | What it returns |
 |---|---|---|
@@ -67,6 +69,11 @@ desktop with `npm run build && npm run dev` and drop the images into
 | `shell_open` | write | open a path or URL in the OS handler |
 | `command_run` | exec | one command, allow-list + explicit arm switch |
 | `pointer` | act | move/click the real mouse, marked by a visible Fairy cursor |
+| `key_inject` | act | type text (≤2000 chars) or press a key combo (ctrl+c, alt+tab, enter…) in the focused window |
+| `clipboard` | act | read (capped, flagged sensitive) or replace clipboard text |
+| `window_control` | act | focus/minimize/maximize/restore a window chosen by title substring and/or process |
+| `fs_write_text` | act | write/append UTF-8 text (≤50000 chars) under home; overwrite needs `overwrite:true`; credential paths and symlink escapes refused |
+| `screenshot` | act | capture the primary display to a real PNG under `home/Fairy/screenshots/`; pixels stay local |
 | `web_search` | read | dated news + encyclopedia evidence block |
 | `web_fetch` | read | one public page reduced to readable text |
 | `reminder` | act | one-off reminders (set/list/cancel) |
@@ -76,7 +83,14 @@ desktop with `npm run build && npm run dev` and drop the images into
 `command_run` is gated twice: the config flag `allowCommandExecution` must be
 armed, and the binary must be on the allow-list. `pointer` has its own separate
 arm switch, `allowPointerControl` — arming command execution does not arm the
-mouse. The web tools refuse loopback,
+mouse. The five v1.7 OS hands have five further independent switches
+(`allowKeyboardControl`, `allowClipboardControl`, `allowWindowControl`,
+`allowFileWrite`, `allowScreenCapture`), all off by default and each journalled
+(`settings.os-gate`) on every flip. Every executor checks its own gate first,
+before parsing arguments or calling a backend, so a closed gate always refuses
+and names the exact Status-tab toggle; unknown keys are rejected, never ignored.
+`fs_write_text` stays inside the allowed roots after symlink resolution and
+refuses credential-like paths. The web tools refuse loopback,
 RFC1918, link-local, `.local`, `.internal` and `.onion` destinations before any
 request is made, and cap every response.
 
@@ -140,8 +154,11 @@ src/desktop/          Electron main process
   doctor.ts             provider probe (npm run doctor)
   preload.cts           typed contextBridge -> window.fairy
 src/system/           electron-free, unit-testable
-  tools.ts              15 tool specs, executors, gating
+  tools.ts              20 tool specs, executors, gating
+  os-control.ts         key-combo parsing, OS control types
+  autostart.ts          launch at login: login item (win/mac) + XDG entry (linux), readback-verified
   pointer.ts            screen-DIP geometry, clamping, button validation
+src/desktop/os/        keyboard + window backends: win32 (PowerShell/C#), darwin (JXA/System Events), linux (X11 C helpers)
 src/desktop/pointer/  desktop cursor: native helpers, overlay motion, service
   backend.ts            win32 (PowerShell/C#), darwin (JXA), linux (XTest C helper)
   overlay.ts            glide / pulse / hold state machine (electron-free)
@@ -244,6 +261,15 @@ installer, DMG and AppImage on their native runners.
   display). See CHANGELOG 1.6.0.
 - The overlay window has not been photographed or visually verified — this
   workspace has no display server.
+- The v1.7 OS hands are verified by unit tests against fake backends plus pure
+  command builders; real key injection, clipboard, window control, screenshots
+  and login-item autostart have not been run on a real desktop from this
+  workspace (no display server, no Electron runtime). Linux X11 keyboard typing
+  is printable ASCII only (it says so otherwise); the Linux window helper does
+  not implement maximize and returns an honest error; Wayland or a missing
+  DISPLAY is reported as unavailable. On macOS keyboard/window control need
+  Accessibility and screenshots need Screen Recording. Code signing / notarised
+  login items are untested. See CHANGELOG 1.7.0.
 - The hosted preview uses a keyless third-party model. It is a demo of the
   shell, not the product's routing or tool loop.
 - No code signing yet, so Windows SmartScreen will warn on the installer.

@@ -11,6 +11,26 @@ interface RecordedCall {
   tools: CloudToolSpec[] | undefined;
 }
 
+/** All seven OS gates closed; tests override just the switch under test. */
+const closedGates = {
+  allowCommandExecution: () => false,
+  allowPointerControl: () => false,
+  allowKeyboardControl: () => false,
+  allowClipboardControl: () => false,
+  allowWindowControl: () => false,
+  allowFileWrite: () => false,
+  allowScreenCapture: () => false,
+};
+const closedGatesCtx = {
+  allowCommandExecution: false,
+  allowPointerControl: false,
+  allowKeyboardControl: false,
+  allowClipboardControl: false,
+  allowWindowControl: false,
+  allowFileWrite: false,
+  allowScreenCapture: false,
+};
+
 /** Gateway double: pops one scripted completion per call, recording every request. */
 function scriptGateway(script: CloudCompletion[]): { gw: ModelGateway; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
@@ -64,12 +84,12 @@ describe('ChatService tool loop', () => {
       onChunk: () => {},
       onState: () => {},
       onToolActivity: e => toolEvents.push(e),
-    }, { registry: reg, allowCommandExecution: () => false, allowPointerControl: () => false });
+    }, { registry: reg, ...closedGates });
 
     const result = await svc.send('status report');
     expect(result.content).toContain('Detected');
     // the tool actually ran once with the model's arguments
-    expect(executions).toEqual([{ name: 'system_info', argsJson: '{}', ctx: { allowCommandExecution: false, allowPointerControl: false } }]);
+    expect(executions).toEqual([{ name: 'system_info', argsJson: '{}', ctx: { ...closedGatesCtx } }]);
     // the second provider round-trip carries the assistant tool_calls + tool result
     const second = calls[1];
     expect(second?.tools).toBeDefined();
@@ -101,8 +121,8 @@ describe('ChatService tool loop', () => {
     let armed = false;
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
+      ...closedGates,
       allowCommandExecution: () => armed,
-      allowPointerControl: () => false,
     });
     await svc.send('who am i');
     expect(executions[0]?.ctx.allowCommandExecution).toBe(false);
@@ -122,14 +142,49 @@ describe('ChatService tool loop', () => {
     let pointerArmed = false;
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
-      allowCommandExecution: () => false, // command gate stays closed throughout
+      ...closedGates, // command gate stays closed throughout
       allowPointerControl: () => pointerArmed,
     });
     await svc.send('point at this');
-    expect(executions[0]?.ctx).toEqual({ allowCommandExecution: false, allowPointerControl: false });
+    expect(executions[0]?.ctx).toEqual({ ...closedGatesCtx });
     pointerArmed = true;
     await svc.send('point at this now');
-    expect(executions[1]?.ctx).toEqual({ allowCommandExecution: false, allowPointerControl: true });
+    expect(executions[1]?.ctx).toEqual({ ...closedGatesCtx, allowPointerControl: true });
+  });
+
+  it('reads each of the five v1.7 OS gates independently on every round', async () => {
+    const { gw } = scriptGateway([
+      { content: '', model: 'm', toolCalls: [{ id: 'k1', name: 'key_inject', arguments: '{"action":"key","combo":"ctrl+c"}' }] },
+      { content: 'Keyboard gate closed, Master.', model: 'm' },
+      { content: '', model: 'm', toolCalls: [{ id: 'k2', name: 'key_inject', arguments: '{"action":"key","combo":"ctrl+c"}' }] },
+      { content: 'Pressed.', model: 'm' },
+    ]);
+    const { reg, executions } = fakeRegistry({ key_inject: { ok: true, json: '{"action":"key"}', summary: 'key ctrl+c', durationMs: 1 } });
+    const live = { keyboard: false, clipboard: true, window: true, fileWrite: true, screenCapture: true };
+    const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
+      registry: reg,
+      ...closedGates,
+      allowKeyboardControl: () => live.keyboard,
+      allowClipboardControl: () => live.clipboard,
+      allowWindowControl: () => live.window,
+      allowFileWrite: () => live.fileWrite,
+      allowScreenCapture: () => live.screenCapture,
+    });
+    await svc.send('copy this');
+    // Only keyboard is closed; the other four gates must not leak into it.
+    expect(executions[0]?.ctx).toEqual({
+      allowCommandExecution: false,
+      allowPointerControl: false,
+      allowKeyboardControl: false,
+      allowClipboardControl: true,
+      allowWindowControl: true,
+      allowFileWrite: true,
+      allowScreenCapture: true,
+    });
+    live.keyboard = true;
+    await svc.send('copy this now');
+    expect(executions[1]?.ctx.allowKeyboardControl).toBe(true);
+    expect(executions[1]?.ctx.allowCommandExecution).toBe(false);
   });
 
   it('chains several tool hops before answering (multi-step)', async () => {
@@ -155,8 +210,7 @@ describe('ChatService tool loop', () => {
     } as unknown as ToolRegistry;
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
-      allowCommandExecution: () => false,
-      allowPointerControl: () => false,
+      ...closedGates,
     });
 
     const result = await svc.send('look into fusion properly');
@@ -179,8 +233,8 @@ describe('ChatService tool loop', () => {
     const { reg, executions } = fakeRegistry();
     const svc = new ChatService(() => gw, null, { onChunk: () => {}, onState: () => {} }, {
       registry: reg,
+      ...closedGates,
       allowCommandExecution: () => true,
-      allowPointerControl: () => false,
     });
     await expect(svc.send('loop forever')).rejects.toThrow(/tool calls only/);
     expect(executions.length).toBe(6); // MAX_TOOL_ROUNDS
@@ -211,7 +265,7 @@ describe('ChatService tool loop', () => {
       onChunk: () => {},
       onState: () => {},
       onToolActivity: e => events.push(e),
-    }, { registry: reg, allowCommandExecution: () => false, allowPointerControl: () => false });
+    }, { registry: reg, ...closedGates });
     const result = await svc.send('do the impossible');
     expect(result.content).toContain('mistake');
     // fakeRegistry.execute returns success for any name; the REAL registry returns
@@ -239,7 +293,7 @@ describe('ChatService steering (v1.3)', () => {
       onChunk: () => {},
       onState: () => {},
       onStep: e => steps.push(e.phase),
-    }, { registry: reg, allowCommandExecution: () => false, allowPointerControl: () => false });
+    }, { registry: reg, ...closedGates });
 
     // Steer while the first round is being answered: the tool executes inside
     // the turn, so hooking execute() is the only reliable moment.

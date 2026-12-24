@@ -7,7 +7,9 @@
 //   read: system_info, power_status, window_list, fs_search, fs_read_text,
 //         net_diagnostics, screen_info
 //   act:  shell_open, command_run (behind Master's explicit toggle),
-//         pointer (v1.6 — behind Master's separate pointer-control toggle)
+//         pointer (v1.6 — behind Master's separate pointer-control toggle),
+//         key_inject, clipboard, window_control, fs_write_text, screenshot
+//         (v1.7 — each behind its own arm switch, off by default)
 //
 // Privacy model: tool results may reach the cloud provider as tool messages.
 // They are therefore 'internal' scope data and only flow to providers whose
@@ -29,6 +31,17 @@ import {
   type PointerButton,
   type PointerInfo,
 } from './pointer.js';
+import {
+  WINDOW_ACTIONS,
+  formatKeyCombo,
+  parseKeyCombo,
+  type ClipboardReadResult,
+  type OsActionResult,
+  type ScreenCaptureOutcome,
+  type WindowControlAction,
+  type WindowControlOutcome,
+  type WindowControlRequest,
+} from './os-control.js';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -49,6 +62,12 @@ export interface ToolExecContext {
   allowCommandExecution: boolean;
   /** Master's separate toggle (v1.6) — pointer refuses when off. */
   allowPointerControl: boolean;
+  /** v1.7 arm switches — each capability refuses before any backend runs when off. */
+  allowKeyboardControl: boolean;
+  allowClipboardControl: boolean;
+  allowWindowControl: boolean;
+  allowFileWrite: boolean;
+  allowScreenCapture: boolean;
 }
 
 export interface ToolExecResult {
@@ -119,6 +138,24 @@ export interface SystemDeps {
     move(x: number, y: number): Promise<PointerActionOutcome>;
     click(x: number, y: number, button: PointerButton, count: number): Promise<PointerActionOutcome>;
   };
+  /** Keyboard injection into the focused window (v1.7, gated). */
+  keyboard: {
+    type(text: string): Promise<OsActionResult>;
+    press(combo: import('./os-control.js').OsKeyCombo): Promise<OsActionResult>;
+  };
+  /** OS clipboard text (v1.7, gated). */
+  clipboard: {
+    read(): Promise<ClipboardReadResult>;
+    write(text: string): Promise<OsActionResult>;
+  };
+  /** Top-level window focus / minimize / maximize / restore (v1.7, gated). */
+  windows: {
+    control(req: WindowControlRequest): Promise<WindowControlOutcome>;
+  };
+  /** Desktop screenshot as PNG base64 (v1.7, gated; the tool writes the file). */
+  screenCapture: {
+    capture(): Promise<ScreenCaptureOutcome>;
+  };
   now(): number;
 }
 
@@ -176,6 +213,10 @@ const NET_CONNECT_TIMEOUT_MS = 3_000;
 const COMMAND_TIMEOUT_MS = 10_000;
 const COMMAND_OUTPUT_CAP = 8_192;
 const WINDOW_LIST_CAP = 32;
+const KEY_TYPE_MAX_CHARS = 2_000;
+const CLIPBOARD_MAX_CHARS = 12_000;
+const FS_WRITE_MAX_CHARS = 50_000;
+const SCREENSHOT_MAX_BYTES = 25 * 1024 * 1024;
 
 function capString(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max) + `…(+${s.length - max} chars)`;
@@ -350,6 +391,103 @@ const SPECS: ToolSpec[] = [
     },
   },
   {
+    name: 'key_inject',
+    label: 'keyboard control',
+    risk: 'act',
+    description:
+      'Type text or press a key combination in whichever window currently has keyboard focus. Use ' +
+      'action:"type" with text (up to 2000 chars) or action:"key" with a combo such as "enter", ' +
+      '"ctrl+c", "alt+tab" or "ctrl+shift+t". Combine with pointer (move/click) and window_control ' +
+      '(focus) to drive an app. Unicode typing: full on Windows and macOS; the Linux X11 helper types ' +
+      'printable ASCII only and says so otherwise. Requires Master to have enabled "Keyboard control" ' +
+      'in the Status tab; otherwise it refuses with instructions. Never type credentials or other ' +
+      'secrets unless Master explicitly asked in this conversation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['type', 'key'], description: 'type text, or press a key combination' },
+        text: { type: 'string', description: 'text to type (action:"type")', maxLength: 2000 },
+        combo: { type: 'string', description: 'key combination, e.g. ctrl+c or enter (action:"key")', maxLength: 64 },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'clipboard',
+    label: 'clipboard',
+    risk: 'act',
+    description:
+      'Read or replace the OS clipboard text. op:"read" returns the current clipboard text (capped; ' +
+      'treat it as possibly sensitive and do not repeat it unless Master asked); op:"write" replaces ' +
+      'it with text (up to 12000 chars). Requires Master to have enabled "Clipboard access" in the ' +
+      'Status tab; otherwise it refuses with instructions.',
+    parameters: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['read', 'write'], description: 'read or write the clipboard' },
+        text: { type: 'string', description: 'new clipboard text (op:write)', maxLength: 12000 },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'window_control',
+    label: 'window control',
+    risk: 'act',
+    description:
+      'Control a visible top-level window: action focus (bring to front), minimize, maximize or ' +
+      'restore. Select the window with titleContains (case-insensitive title substring) and/or ' +
+      'process (process name, .exe optional); the first matching window is acted on and its title is ' +
+      'reported. Requires Master to have enabled "Window control" in the Status tab. On Linux/X11, ' +
+      'maximize is not supported by the helper and is reported as an error, never faked.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['focus', 'minimize', 'maximize', 'restore'], description: 'window operation' },
+        titleContains: { type: 'string', description: 'case-insensitive substring of the window title', maxLength: 160 },
+        process: { type: 'string', description: 'case-insensitive process name, e.g. firefox or notepad.exe', maxLength: 80 },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'fs_write_text',
+    label: 'file write',
+    risk: 'act',
+    description:
+      'Create or modify a UTF-8 text file under Master\'s home directory (up to 50000 chars per call). ' +
+      'op:"write" (default) overwrites only when overwrite:true is passed and the file already exists; ' +
+      'op:"append" adds to the end. Parent directories must exist unless createDirs:true. Credential-like ' +
+      'paths and symlink escapes are refused by policy. Requires Master to have enabled "File writing" in ' +
+      'the Status tab. Report the returned byte count and path.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'absolute path under home', minLength: 1, maxLength: 1024 },
+        content: { type: 'string', description: 'UTF-8 text to write (may be empty)', maxLength: 50000 },
+        op: { type: 'string', enum: ['write', 'append'], description: 'write (default) or append' },
+        overwrite: { type: 'boolean', description: 'must be true to replace an existing file' },
+        createDirs: { type: 'boolean', description: 'create missing parent directories' },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'screenshot',
+    label: 'screenshots',
+    risk: 'act',
+    description:
+      'Capture the primary display to a real PNG file under home (Fairy/screenshots/). Returns the ' +
+      'saved path, pixel dimensions and byte size; the pixels are not sent to the model. On macOS the ' +
+      'first capture may require Screen Recording permission; failures are reported verbatim. Requires ' +
+      'Master to have enabled "Screen capture" in the Status tab.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'web_search',
     label: 'web search',
     risk: 'read',
@@ -520,6 +658,65 @@ export class ToolRegistry {
     throw new Error(`path must stay inside: ${roots.join(', ')}`);
   }
 
+  /**
+   * Stricter path check for writes: lexical containment is not enough when a
+   * symlink inside home points outside it. Resolve the target (or its nearest
+   * existing ancestor) and require the REAL location to stay inside a real root.
+   */
+  private async resolveWritePath(p: string): Promise<string> {
+    const lexical = this.resolveInRoots(p);
+    const realRoots: string[] = [];
+    for (const root of this.deps.roots()) {
+      realRoots.push(await fsp.realpath(root).catch(() => path.resolve(root)));
+    }
+    const insideReal = (candidate: string): boolean => realRoots.some(realRoot => {
+      const rel = path.relative(realRoot, candidate);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    let targetLstat: import('node:fs').Stats | null = null;
+    try {
+      targetLstat = await fsp.lstat(lexical);
+    } catch { /* new file */ }
+    if (targetLstat !== null) {
+      if (targetLstat.isSymbolicLink()) {
+        let targetReal: string;
+        try {
+          targetReal = await fsp.realpath(lexical);
+        } catch {
+          throw new Error('refusing to write through a dangling symlink');
+        }
+        if (isSensitivePath(targetReal)) {
+          throw new Error('path withheld: looks like credential material. Ask Master to provide it directly.');
+        }
+        if (!insideReal(targetReal)) throw new Error('path must stay inside the allowed roots (symlink points outside)');
+      } else if (!targetLstat.isFile()) {
+        throw new Error(`not a regular file: ${lexical}`);
+      }
+    }
+    // Nearest existing ancestor (covers new files and symlinked parent folders).
+    let ancestor = path.dirname(lexical);
+    while (ancestor !== path.dirname(ancestor)) {
+      try {
+        await fsp.lstat(ancestor);
+        break;
+      } catch {
+        ancestor = path.dirname(ancestor);
+      }
+    }
+    let realAncestor: string;
+    try {
+      realAncestor = await fsp.realpath(ancestor);
+    } catch {
+      throw new Error(`parent directory is not accessible: ${ancestor}`);
+    }
+    const candidate = path.join(realAncestor, path.relative(ancestor, lexical));
+    if (isSensitivePath(candidate)) {
+      throw new Error('path withheld: looks like credential material. Ask Master to provide it directly.');
+    }
+    if (!insideReal(candidate)) throw new Error('path must stay inside the allowed roots (symlink points outside)');
+    return lexical;
+  }
+
   async execute(name: string, argsJson: string, ctx: ToolExecContext): Promise<ToolExecResult> {
     const started = Date.now();
     const spec = this.byName.get(name);
@@ -548,6 +745,11 @@ export class ToolRegistry {
         case 'shell_open': return await this.shellOpen(args, started);
         case 'command_run': return await this.commandRun(args, ctx, started);
         case 'pointer': return await this.pointerTool(args, ctx, started);
+        case 'key_inject': return await this.keyInjectTool(args, ctx, started);
+        case 'clipboard': return await this.clipboardTool(args, ctx, started);
+        case 'window_control': return await this.windowControlTool(args, ctx, started);
+        case 'fs_write_text': return await this.fsWriteText(args, ctx, started);
+        case 'screenshot': return await this.screenshotTool(args, ctx, started);
         case 'web_search': return await this.webSearchTool(args, started);
         case 'web_fetch': return await this.webFetchTool(args, started);
         case 'reminder': return await this.reminderTool(args, started);
@@ -893,6 +1095,298 @@ export class ToolRegistry {
       ? `${action}${action === 'click' ? ` ${button}${count > 1 ? ` ×${count}` : ''}` : ''} · ${where}`
       : `${action} failed · ${outcome.error ?? 'unknown error'}`;
     return result(outcome.ok, outcome, summary, started);
+  }
+
+  // ── OS control (v1.7): keyboard, clipboard, windows, file writing, screenshots ──
+
+  private async keyInjectTool(
+    args: Record<string, unknown>,
+    ctx: ToolExecContext,
+    started: number,
+  ): Promise<ToolExecResult> {
+    if (!ctx.allowKeyboardControl) {
+      return err(
+        {
+          error: 'keyboard control is disabled',
+          hint: 'Master must enable “Keyboard control” in the Status tab. Tell Master exactly that.',
+        },
+        'keyboard disabled — needs Master\'s toggle',
+        started,
+      );
+    }
+    const allowedKeys = new Set(['action', 'text', 'combo']);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`unexpected argument '${capString(key, 32)}' for key_inject`);
+    }
+    const action = this.str(args, 'action', 8);
+    if (action !== 'type' && action !== 'key') throw new Error("'action' must be 'type' or 'key'");
+    if (action === 'type') {
+      if (args['combo'] !== undefined) throw new Error("'combo' is only valid with action:'key'");
+      if (typeof args['text'] !== 'string') throw new Error("action:'type' needs a string 'text'");
+      if (args['text'].length === 0 || args['text'].length > KEY_TYPE_MAX_CHARS) {
+        throw new Error(`'text' must be 1-${KEY_TYPE_MAX_CHARS} chars`);
+      }
+      if (args['text'].includes('\0')) throw new Error("'text' must not contain NUL bytes");
+      const text = args['text'];
+      const outcome = await this.deps.keyboard.type(text);
+      return result(
+        outcome.ok,
+        { action: 'type', chars: text.length, backend: outcome.backend, error: outcome.error },
+        outcome.ok
+          ? `typed ${text.length} char${text.length === 1 ? '' : 's'}`
+          : `type failed · ${outcome.error ?? 'unknown error'}`,
+        started,
+      );
+    }
+    if (args['text'] !== undefined) throw new Error("'text' is only valid with action:'type'");
+    const rawCombo = this.str(args, 'combo', 64);
+    const combo = parseKeyCombo(rawCombo);
+    const outcome = await this.deps.keyboard.press(combo);
+    const label = formatKeyCombo(combo);
+    return result(
+      outcome.ok,
+      { action: 'key', combo: label, backend: outcome.backend, error: outcome.error },
+      outcome.ok ? `key ${label}` : `key ${label} failed · ${outcome.error ?? 'unknown error'}`,
+      started,
+    );
+  }
+
+  private async clipboardTool(
+    args: Record<string, unknown>,
+    ctx: ToolExecContext,
+    started: number,
+  ): Promise<ToolExecResult> {
+    if (!ctx.allowClipboardControl) {
+      return err(
+        {
+          error: 'clipboard access is disabled',
+          hint: 'Master must enable “Clipboard access” in the Status tab. Tell Master exactly that.',
+        },
+        'clipboard disabled — needs Master\'s toggle',
+        started,
+      );
+    }
+    const allowedKeys = new Set(['op', 'text']);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`unexpected argument '${capString(key, 32)}' for clipboard`);
+    }
+    const op = this.str(args, 'op', 8);
+    if (op === 'read') {
+      if (args['text'] !== undefined) throw new Error("'text' is only valid with op:'write'");
+      const read = await this.deps.clipboard.read();
+      if (!read.ok) {
+        return result(false, { op: 'read', error: read.error ?? 'clipboard read failed' },
+          `clipboard read failed · ${read.error ?? 'unknown error'}`, started);
+      }
+      const full = read.text;
+      // The text handed to the model must fit inside MAX_TOOL_JSON_CHARS with a
+      // still-valid JSON envelope (escaping can expand one char to six), so the
+      // readable budget is measured on the serialized payload, not on the text.
+      const note = 'clipboard contents may be sensitive — do not repeat them unless Master asked.';
+      const budget = (shown: string) => ({
+        op: 'read' as const,
+        length: full.length,
+        truncated: shown.length < full.length,
+        text: shown,
+        note,
+      });
+      let shown = full.length > CLIPBOARD_MAX_CHARS ? full.slice(0, CLIPBOARD_MAX_CHARS) : full;
+      while (shown.length > 0 && JSON.stringify(budget(shown)).length > MAX_TOOL_JSON_CHARS) {
+        const over = JSON.stringify(budget(shown)).length - MAX_TOOL_JSON_CHARS;
+        shown = shown.slice(0, Math.max(0, shown.length - Math.max(over, Math.ceil(shown.length / 8))));
+      }
+      return result(
+        true,
+        budget(shown),
+        `clipboard read · ${full.length} char${full.length === 1 ? '' : 's'}`,
+        started,
+      );
+    }
+    if (op === 'write') {
+      if (typeof args['text'] !== 'string') throw new Error("op:'write' needs a string 'text'");
+      if (args['text'].length === 0 || args['text'].length > CLIPBOARD_MAX_CHARS) {
+        throw new Error(`'text' must be 1-${CLIPBOARD_MAX_CHARS} chars`);
+      }
+      if (args['text'].includes('\0')) throw new Error("'text' must not contain NUL bytes");
+      const text = args['text'];
+      const written = await this.deps.clipboard.write(text);
+      return result(
+        written.ok,
+        { op: 'write', chars: text.length, backend: written.backend, error: written.error },
+        written.ok
+          ? `clipboard written · ${text.length} char${text.length === 1 ? '' : 's'}`
+          : `clipboard write failed · ${written.error ?? 'unknown error'}`,
+        started,
+      );
+    }
+    throw new Error("'op' must be 'read' or 'write'");
+  }
+
+  private async windowControlTool(
+    args: Record<string, unknown>,
+    ctx: ToolExecContext,
+    started: number,
+  ): Promise<ToolExecResult> {
+    if (!ctx.allowWindowControl) {
+      return err(
+        {
+          error: 'window control is disabled',
+          hint: 'Master must enable “Window control” in the Status tab. Tell Master exactly that.',
+        },
+        'window control disabled — needs Master\'s toggle',
+        started,
+      );
+    }
+    const allowedKeys = new Set(['action', 'titleContains', 'process']);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`unexpected argument '${capString(key, 32)}' for window_control`);
+    }
+    const action = this.str(args, 'action', 12) as WindowControlAction;
+    if (!WINDOW_ACTIONS.includes(action)) {
+      throw new Error("'action' must be one of focus, minimize, maximize, restore");
+    }
+    const titleContains = args['titleContains'] === undefined ? undefined : this.str(args, 'titleContains', 160);
+    const processName = args['process'] === undefined ? undefined : this.str(args, 'process', 80);
+    if (titleContains === undefined && processName === undefined) {
+      throw new Error('window_control needs titleContains and/or process to choose a window');
+    }
+    const outcome = await this.deps.windows.control({
+      action,
+      ...(titleContains !== undefined ? { titleContains } : {}),
+      ...(processName !== undefined ? { process: processName } : {}),
+    });
+    const matched = outcome.matchedTitle !== null ? ` · ${capString(outcome.matchedTitle, 60)}` : '';
+    return result(
+      outcome.ok,
+      outcome,
+      outcome.ok
+        ? `${action}${matched}`
+        : `${action} failed · ${outcome.error ?? 'unknown error'}`,
+      started,
+    );
+  }
+
+  private async fsWriteText(
+    args: Record<string, unknown>,
+    ctx: ToolExecContext,
+    started: number,
+  ): Promise<ToolExecResult> {
+    if (!ctx.allowFileWrite) {
+      return err(
+        {
+          error: 'file writing is disabled',
+          hint: 'Master must enable “File writing” in the Status tab. Tell Master exactly that.',
+        },
+        'file write disabled — needs Master\'s toggle',
+        started,
+      );
+    }
+    const allowedKeys = new Set(['path', 'content', 'op', 'overwrite', 'createDirs']);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`unexpected argument '${capString(key, 32)}' for fs_write_text`);
+    }
+    const rawPath = this.str(args, 'path', 1024);
+    const content = args['content'];
+    if (typeof content !== 'string') throw new Error("'content' must be a string");
+    if (content.length > FS_WRITE_MAX_CHARS) throw new Error(`'content' exceeds ${FS_WRITE_MAX_CHARS} chars`);
+    if (content.includes('\0')) throw new Error("'content' must not contain NUL bytes (UTF-8 text only)");
+    let op: 'write' | 'append' = 'write';
+    if (args['op'] !== undefined) {
+      const rawOp = this.str(args, 'op', 8);
+      if (rawOp !== 'write' && rawOp !== 'append') throw new Error("'op' must be 'write' or 'append'");
+      op = rawOp;
+    }
+    for (const flag of ['overwrite', 'createDirs'] as const) {
+      if (args[flag] !== undefined && typeof args[flag] !== 'boolean') throw new Error(`'${flag}' must be a boolean`);
+    }
+    const overwrite = args['overwrite'] === true;
+    const createDirs = args['createDirs'] === true;
+    const resolved = await this.resolveWritePath(rawPath);
+    let exists = false;
+    try {
+      const st = await fsp.lstat(resolved);
+      exists = st.isFile() || (st.isSymbolicLink() && (await fsp.stat(resolved)).isFile());
+      if (!exists) throw new Error(`not a regular file: ${resolved}`);
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith('not a regular file')) throw e;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') throw e;
+    }
+    if (op === 'write' && exists && !overwrite) {
+      throw new Error('file already exists — pass overwrite:true to replace it, or use op:"append"');
+    }
+    const parent = path.dirname(resolved);
+    if (createDirs) {
+      await fsp.mkdir(parent, { recursive: true });
+    } else {
+      const dirStat = await fsp.stat(parent).catch(() => null);
+      if (dirStat === null || !dirStat.isDirectory()) {
+        throw new Error(`parent directory does not exist: ${parent} — pass createDirs:true to create it`);
+      }
+    }
+    if (op === 'append') await fsp.appendFile(resolved, content, 'utf8');
+    else await fsp.writeFile(resolved, content, 'utf8');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    return result(
+      true,
+      { path: resolved, op, bytes, created: !exists, overwrote: exists && op === 'write' },
+      `${op === 'append' ? 'appended' : 'wrote'} ${bytes}B → ${path.basename(resolved)}`,
+      started,
+    );
+  }
+
+  private async screenshotTool(
+    args: Record<string, unknown>,
+    ctx: ToolExecContext,
+    started: number,
+  ): Promise<ToolExecResult> {
+    if (!ctx.allowScreenCapture) {
+      return err(
+        {
+          error: 'screen capture is disabled',
+          hint: 'Master must enable “Screen capture” in the Status tab. Tell Master exactly that.',
+        },
+        'screen capture disabled — needs Master\'s toggle',
+        started,
+      );
+    }
+    const allowedKeys = new Set<string>();
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`unexpected argument '${capString(key, 32)}' for screenshot`);
+    }
+    const capture = await this.deps.screenCapture.capture();
+    if (!capture.ok || capture.pngBase64 === null || capture.pngBase64.length === 0) {
+      return result(false, { error: capture.error ?? 'screen capture failed' },
+        `screenshot failed · ${capture.error ?? 'unknown error'}`, started);
+    }
+    const png = Buffer.from(capture.pngBase64, 'base64');
+    const signature = png.subarray(0, 8).toString('hex');
+    if (png.length === 0 || signature !== '89504e470d0a1a0a') {
+      return result(false, { error: 'capture backend did not return a PNG image' }, 'screenshot failed · not a PNG', started);
+    }
+    if (png.length > SCREENSHOT_MAX_BYTES) {
+      return result(false, { error: `captured PNG is ${png.length} bytes; cap is ${SCREENSHOT_MAX_BYTES}` },
+        'screenshot failed · image too large', started);
+    }
+    const root = this.deps.roots()[0];
+    if (root === undefined) throw new Error('no allowed roots configured');
+    const dir = path.join(root, 'Fairy', 'screenshots');
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const file = path.join(dir, `fairy-${stamp}-${process.pid}.png`);
+    await fsp.writeFile(file, png, { flag: 'wx', mode: 0o600 });
+    return result(
+      true,
+      {
+        path: file,
+        width: capture.width,
+        height: capture.height,
+        bytes: png.length,
+        sourceName: capture.sourceName,
+      },
+      `screenshot · ${capture.width}×${capture.height} · ${capString(path.basename(file), 48)}`,
+      started,
+    );
   }
 
   // ── Research + task queue ─────────────────────────────────────────────────

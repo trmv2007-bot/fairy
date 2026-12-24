@@ -196,6 +196,57 @@ export const COMMANDS: CommandSpec[] = [
     },
   },
   {
+    name: 'keys',
+    args: 'text · ctrl+s',
+    summary: 'Type text or press a key combination in the focused window — needs keyboard control armed.',
+    category: 'control',
+    effect: 'electron',
+    gated: true,
+    prompt: (args) => {
+      const a = args.trim();
+      if (a === '') {
+        return 'Ask me what to type or which key combination to press, then use the key_inject tool.';
+      }
+      return `Using the key_inject tool: if "${a}" is a key combination (such as ctrl+s, enter or alt+tab), press it with action:"key"; otherwise type it literally with action:"type". Report the outcome verbatim.`;
+    },
+  },
+  {
+    name: 'window',
+    args: 'focus · minimize · maximize · restore title',
+    summary: 'Focus, minimize, maximize or restore a window — needs window control armed.',
+    category: 'control',
+    effect: 'electron',
+    gated: true,
+    prompt: (args) => {
+      const a = args.trim();
+      if (a === '') {
+        return 'Ask me which window and what to do with it (focus, minimize, maximize or restore), then use the window_control tool.';
+      }
+      return `Using the window_control tool (titleContains/process as needed): ${a}. Report the matched window title or the error verbatim.`;
+    },
+  },
+  {
+    name: 'write',
+    args: 'path text',
+    summary: 'Write a text file under home — needs file writing armed and overwrite:true to replace.',
+    category: 'files',
+    effect: 'electron',
+    gated: true,
+    prompt: (args) => {
+      const a = args.trim();
+      if (a === '') return 'Ask me which file under my home directory to write and what text it should contain, then use the fs_write_text tool.';
+      return `Using the fs_write_text tool, write the text I specify to ${a} (the first token is the path; the rest is content). If the file exists, ask before passing overwrite:true. Report the returned path and byte count.`;
+    },
+  },
+  {
+    name: 'shot',
+    summary: 'Capture the primary display to a PNG under home/Fairy/screenshots — needs screen capture armed.',
+    category: 'control',
+    effect: 'electron',
+    gated: true,
+    prompt: () => 'Use the screenshot tool to capture the primary display, then report the saved path, dimensions and byte size verbatim. Do not claim to see the image.',
+  },
+  {
     name: 'search',
     args: 'query',
     summary: 'Search the live web now and show the raw, dated results.',
@@ -330,7 +381,25 @@ export const HANDS: Hand[] = [
   { tool: 'shell_open', label: 'Open target', effect: 'act', detail: 'http(s) URL or a file under home' },
   { tool: 'command_run', label: 'Command run', effect: 'act', detail: 'allowlisted diagnostics only', gated: true },
   { tool: 'pointer', label: 'Desktop pointer', effect: 'act', detail: 'real cursor move and click, marked by a visible Fairy cursor', gated: true },
+  { tool: 'key_inject', label: 'Keyboard control', effect: 'act', detail: 'type text and press key combinations in the focused window', gated: true },
+  { tool: 'clipboard', label: 'Clipboard', effect: 'act', detail: 'read or replace clipboard text', gated: true },
+  { tool: 'window_control', label: 'Window control', effect: 'act', detail: 'focus, minimize, maximize or restore a window by title/process', gated: true },
+  { tool: 'fs_write_text', label: 'File write', effect: 'act', detail: 'write or append UTF-8 text under home, overwrite-guarded', gated: true },
+  { tool: 'screenshot', label: 'Screen capture', effect: 'act', detail: 'capture the primary display to a PNG under home/Fairy/screenshots', gated: true },
 ];
+
+/** Which toggle arms a hand; true = always available. */
+export type HandGate = 'allowCommandExecution' | 'allowPointerControl' | 'allowKeyboardControl' | 'allowClipboardControl' | 'allowWindowControl' | 'allowFileWrite' | 'allowScreenCapture';
+
+export const HAND_GATES: Record<string, HandGate> = {
+  command_run: 'allowCommandExecution',
+  pointer: 'allowPointerControl',
+  key_inject: 'allowKeyboardControl',
+  clipboard: 'allowClipboardControl',
+  window_control: 'allowWindowControl',
+  fs_write_text: 'allowFileWrite',
+  screenshot: 'allowScreenCapture',
+};
 
 const BY_NAME = new Map(COMMANDS.map(c => [c.name, c]));
 

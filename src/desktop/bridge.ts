@@ -39,9 +39,25 @@ export interface PersistedConfigWire {
   allowCommandExecution?: boolean;
   /** Master's opt-in for the pointer tool (v1.6); absent = off. */
   allowPointerControl?: boolean;
+  /** v1.7 OS control gates; absent = off. */
+  allowKeyboardControl?: boolean;
+  allowClipboardControl?: boolean;
+  allowWindowControl?: boolean;
+  allowFileWrite?: boolean;
+  allowScreenCapture?: boolean;
+  /** Body (v1.7): launch at OS login; absent = off. */
+  launchAtLogin?: boolean;
   /** Floating orb widget enabled; absent = off. */
   floatingOrb?: boolean;
 }
+
+/** Independent v1.7 OS-control gates toggled through one journalled IPC call. */
+export type OsGateKey =
+  | 'allowKeyboardControl'
+  | 'allowClipboardControl'
+  | 'allowWindowControl'
+  | 'allowFileWrite'
+  | 'allowScreenCapture';
 
 export interface SaveProviderPayload {
   endpointId: string;
@@ -226,8 +242,14 @@ export interface FairyBridge {
     setCommandExecution(enabled: boolean): Promise<SettingsResult>;
     /** Arms or disarms the desktop pointer tool (journaled both ways). */
     setPointerControl(enabled: boolean): Promise<SettingsResult>;
+    /** Arms or disarms one v1.7 OS-control gate (journaled both ways, never bundled). */
+    setOsGate?(gate: OsGateKey, enabled: boolean): Promise<SettingsResult>;
+    /** Turns launch-at-login on or off through the real OS mechanism (journaled). */
+    setLaunchAtLogin?(enabled: boolean): Promise<SettingsResult>;
     /** Shows or dismisses the floating orb widget (journaled). */
     setFloatingOrb(enabled: boolean): Promise<SettingsResult>;
+    /** Fires when the tray changes a setting the renderer did not initiate. */
+    onChanged?(cb: (config: PersistedConfigWire) => void): () => void;
   };
   /** Overlay-only (the `?view=cursor` window): click-pulse effects. */
   pointer: {

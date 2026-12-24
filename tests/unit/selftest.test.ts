@@ -64,6 +64,14 @@ function deviceDeps(overrides: Partial<DeviceCheckDeps> = {}): DeviceCheckDeps {
     pointer: {
       probe: async () => ({ ok: true, backend: 'test-backend', reason: null, detail: 'stub probe' }),
     },
+    keyboard: {
+      probe: async () => ({ ok: true, backend: 'test-keyboard', reason: null, detail: 'stub keyboard' }),
+    },
+    windows: {
+      probe: async () => ({ ok: true, backend: 'test-windows', reason: null, detail: 'stub windows' }),
+    },
+    clipboard: { available: () => true },
+    screenCapture: { available: () => true },
     search: async () => 'x'.repeat(120),
     page: async () => 'y'.repeat(120),
     assertPublic: () => { throw new Error('not on the public internet'); },
@@ -76,8 +84,110 @@ describe('deviceChecks', () => {
   it('passes every check when the subsystems behave', async () => {
     const report = await runSelfChecks(deviceChecks(deviceDeps()));
     expect(report.failed, JSON.stringify(report.results)).toBe(0);
-    expect(report.passed).toBe(11);
+    expect(report.passed).toBe(16);
     expect(report.skipped).toBe(0);
+  });
+
+  it('skips every v1.7 backend check with an honest reason when the optional probes are absent', async () => {
+    const { keyboard, windows, clipboard, screenCapture: _screenCapture, ...base } = deviceDeps();
+    expect([keyboard, windows, clipboard]).toHaveLength(3);
+    const report = await runSelfChecks(deviceChecks(base));
+    const byId = Object.fromEntries(report.results.map(r => [r.id, r]));
+    for (const id of ['keyboard.backend', 'windows.backend', 'clipboard.backend', 'screenshot.backend']) {
+      expect(byId[id]?.status, id).toBe('skip');
+      expect(byId[id]?.detail.length, id).toBeGreaterThan(8);
+    }
+    expect(byId['keyboard.backend']?.detail).toContain('not attached');
+    expect(byId['windows.backend']?.detail).toContain('not attached');
+    expect(byId['clipboard.backend']?.detail).toContain('not attached');
+    expect(byId['screenshot.backend']?.detail).toContain('not attached');
+    expect(report.failed, JSON.stringify(report.results)).toBe(0);
+    expect(report.skipped).toBe(4);
+  });
+
+  it('skips keyboard and windows backends with the probe reason when the probe refuses', async () => {
+    const report = await runSelfChecks(deviceChecks(deviceDeps({
+      keyboard: { probe: async () => ({ ok: false, backend: 'linux-xdotool', reason: 'Wayland session: blocked', detail: null }) },
+      windows: { probe: async () => ({ ok: false, backend: 'linux-xdotool', reason: 'xdotool not installed', detail: null }) },
+      clipboard: { available: () => false },
+      screenCapture: { available: () => false },
+    })));
+    const byId = Object.fromEntries(report.results.map(r => [r.id, r]));
+    expect(byId['keyboard.backend']?.status).toBe('skip');
+    expect(byId['keyboard.backend']?.detail).toBe('Wayland session: blocked');
+    expect(byId['windows.backend']?.status).toBe('skip');
+    expect(byId['windows.backend']?.detail).toBe('xdotool not installed');
+    expect(byId['clipboard.backend']?.status).toBe('skip');
+    expect(byId['screenshot.backend']?.status).toBe('skip');
+    expect(report.failed, JSON.stringify(report.results)).toBe(0);
+  });
+
+  it('fails a backend check honestly when its probe throws', async () => {
+    const report = await runSelfChecks(deviceChecks(deviceDeps({
+      keyboard: { probe: async () => { throw new Error('probe exploded'); } },
+      windows: { probe: async () => { throw new Error('window probe exploded'); } },
+      clipboard: { available: () => { throw new Error('clipboard probe exploded'); } },
+      screenCapture: { available: () => { throw new Error('capture probe exploded'); } },
+    })));
+    const byId = Object.fromEntries(report.results.map(r => [r.id, r]));
+    expect(byId['keyboard.backend']?.status).toBe('fail');
+    expect(byId['keyboard.backend']?.detail).toContain('probe exploded');
+    expect(byId['windows.backend']?.status).toBe('fail');
+    expect(byId['windows.backend']?.detail).toContain('window probe exploded');
+    expect(byId['clipboard.backend']?.status).toBe('fail');
+    expect(byId['clipboard.backend']?.detail).toContain('clipboard probe exploded');
+    expect(byId['screenshot.backend']?.status).toBe('fail');
+    expect(byId['screenshot.backend']?.detail).toContain('capture probe exploded');
+    expect(report.passed).toBe(12);
+  });
+
+  it('fails the os.gates check if any v1.7 gated tool executes with every gate closed, and passes when all are refused', async () => {
+    const v17Tools = ['key_inject', 'clipboard', 'window_control', 'fs_write_text', 'screenshot'];
+    for (const leaky of v17Tools) {
+      const deps = deviceDeps({
+        registry: {
+          specs: () => [{}],
+          declarations: () => [{}],
+          execute: async (name) => ({ ok: name === leaky, summary: name === leaky ? 'ran anyway' : 'refused' }),
+        },
+      });
+      const report = await runSelfChecks(deviceChecks(deps));
+      const check = report.results.find(r => r.id === 'os.gates');
+      expect(check?.status, leaky).toBe('fail');
+      expect(check?.detail, leaky).toContain(leaky);
+    }
+
+    const refused = await runSelfChecks(deviceChecks(deviceDeps()));
+    const pass = refused.results.find(r => r.id === 'os.gates');
+    expect(pass?.status).toBe('pass');
+    expect(pass?.detail).toContain('key_inject');
+    expect(pass?.detail).toContain('screenshot');
+  });
+
+  it('passes every closed gate to the registry for the os.gates check (all seven switches false)', async () => {
+    const seen: Record<string, unknown>[] = [];
+    const deps = deviceDeps({
+      registry: {
+        specs: () => [{}],
+        declarations: () => [{}],
+        execute: async (_name, _args, ctx) => { seen.push({ ...ctx }); return { ok: false, summary: 'refused' }; },
+      },
+    });
+    const report = await runSelfChecks(deviceChecks(deps));
+    expect(report.results.find(r => r.id === 'os.gates')?.status).toBe('pass');
+    expect(seen.length).toBeGreaterThanOrEqual(5);
+    for (const ctx of seen) {
+      expect(Object.keys(ctx).sort()).toEqual([
+        'allowClipboardControl',
+        'allowCommandExecution',
+        'allowFileWrite',
+        'allowKeyboardControl',
+        'allowPointerControl',
+        'allowScreenCapture',
+        'allowWindowControl',
+      ]);
+      for (const value of Object.values(ctx)) expect(value).toBe(false);
+    }
   });
 
   it('reports the pointer backend honestly: pass when the probe answers, skip with the reason when it refuses', async () => {

@@ -67,6 +67,19 @@ function observe(config: PersistedConfigWire | null, brokerOnline: boolean, snap
       section: 'status',
     };
   }
+  const osArmed = config?.allowKeyboardControl === true
+    || config?.allowClipboardControl === true
+    || config?.allowWindowControl === true
+    || config?.allowFileWrite === true
+    || config?.allowScreenCapture === true;
+  if (!osArmed) {
+    return {
+      code: 'GATE.03',
+      body: <>Pointer control is armed, but the keyboard, clipboard, window, file-write and screenshot gates are not. I can point; I cannot yet type. <em>Seven switches, Master.</em></>,
+      action: 'Inspect gates',
+      section: 'status',
+    };
+  }
   return {
     code: 'IDLE.04',
     body: <>All systems nominal. The electricity meter is turning, as agreed. <em>Awaiting instruction.</em></>,

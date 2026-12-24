@@ -3,7 +3,7 @@
 // exposes exactly the typed surface in bridge.ts — nothing else.
 // v0.2: Fairy's hands — the tool registry, real-device Status HUD snapshot, and
 // the chat tool-execution loop are wired here.
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, screen, shell, powerMonitor, systemPreferences, Tray } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, screen, shell, powerMonitor, systemPreferences, Tray } from 'electron';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -34,11 +34,14 @@ import { searchWeb, fetchPage, browsePage, assertPublicUrl } from '../system/web
 import { runSelfChecks } from '../system/selftest.js';
 import { deviceChecks } from '../runtime/device-checks.js';
 import { runDoctor, formatReport } from './doctor.js';
-import type { BrokerStateEvent, ChatChunkEvent, PersistedConfigWire, PointerEffectEvent, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
+import type { BrokerStateEvent, ChatChunkEvent, OsGateKey, PersistedConfigWire, PointerEffectEvent, PoolStatusWire, ProviderWire, RuntimeStateEvent, SettingsResult } from './bridge.js';
 import type { PointerDisplay } from '../system/pointer.js';
+import type { ScreenCaptureOutcome } from '../system/os-control.js';
 import { PointerOverlay, type OverlaySurface } from './pointer/overlay.js';
 import { PointerService } from './pointer/service.js';
 import { createPointerInjector, nodeProcessRunner } from './pointer/backend.js';
+import { createKeyboardInjector, createWindowController } from './os/backend.js';
+import { applyAutostart, readAutostart, type AutostartDeps } from './autostart.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -186,32 +189,47 @@ function createTray(): void {
     const icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
     tray = new Tray(icon);
     tray.setToolTip('Fairy — Type-III intelligence');
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'Open Fairy', click: () => togglePanel() },
-      { type: 'separator' },
-      {
-        label: 'Floating orb',
-        type: 'checkbox',
-        checked: settingsStore.load().floatingOrb === true,
-        click: (item) => {
-          try {
-            const cfg = settingsStore.load();
-            if (item.checked) cfg.floatingOrb = true;
-            else delete cfg.floatingOrb;
-            settingsStore.save(cfg);
-            applyFloatingOrb(item.checked);
-          } catch { /* tray mirrors the setting; the Settings tab is authoritative */ }
-        },
-      },
-      { type: 'separator' },
-      { label: 'Quit', click: () => { quitting = true; app.quit(); } },
-    ]));
+    refreshTrayMenu();
     tray.on('click', () => togglePanel());
+    tray.on('double-click', () => togglePanel());
   } catch (err) {
     // No tray host (headless Linux CI, stripped desktops): everything else works.
     tray = null;
     console.error('[fairy] tray unavailable:', err instanceof Error ? err.message : String(err));
   }
+}
+
+function refreshTrayMenu(): void {
+  if (tray === null) return;
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Fairy', click: () => togglePanel() },
+    { label: 'Summon console: Ctrl/Cmd+Shift+F', enabled: false },
+    { type: 'separator' },
+    {
+      label: 'Floating orb',
+      type: 'checkbox',
+      checked: settingsStore.load().floatingOrb === true,
+      click: (item) => {
+        try {
+          const cfg = settingsStore.load();
+          if (item.checked) cfg.floatingOrb = true;
+          else delete cfg.floatingOrb;
+          settingsStore.save(cfg);
+          applyFloatingOrb(item.checked);
+        } catch { /* tray mirrors the setting; the Settings tab is authoritative */ }
+      },
+    },
+    {
+      label: 'Start with system',
+      type: 'checkbox',
+      checked: settingsStore.load().launchAtLogin === true,
+      click: (item) => {
+        void toggleLaunchFromTray(item.checked);
+      },
+    },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { quitting = true; app.quit(); } },
+  ]));
 }
 
 export function getMainWindow(): BrowserWindow | null { return mainWindow; }
@@ -426,6 +444,66 @@ const pointerService = new PointerService({
   journal,
 });
 
+// ── OS control backends (v1.7) ─────────────────────────────────────────────
+// Keyboard injection and window control use the same native-helper pattern as
+// the pointer (win32 PowerShell SendInput/user32, macOS CGEvent/System Events,
+// Linux X11 XTest/Xlib helper compiled on demand); every route reports honestly
+// when it cannot run. Clipboard uses Electron's own clipboard; screenshots use
+// Electron's desktopCapturer.
+const osBackendEnv = {
+  platform: process.platform,
+  env: process.env,
+  cacheDir: path.join(app.getPath('userData'), 'os-helper'),
+  run: nodeProcessRunner,
+};
+const keyboardInjector = createKeyboardInjector(osBackendEnv);
+const windowController = createWindowController(osBackendEnv);
+
+async function capturePrimaryScreen(): Promise<ScreenCaptureOutcome> {
+  try {
+    const primary = screen.getPrimaryDisplay();
+    const wanted = {
+      width: Math.max(1, Math.min(7680, Math.round(primary.size.width * primary.scaleFactor))),
+      height: Math.max(1, Math.min(4320, Math.round(primary.size.height * primary.scaleFactor))),
+    };
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: wanted,
+      fetchWindowIcons: false,
+    });
+    const source = sources.find(s => s.display_id === String(primary.id)) ?? sources[0];
+    if (!source) {
+      return { ok: false, pngBase64: null, width: 0, height: 0, sourceName: null, error: 'no screen capture source is available (no display or capture permission refused)' };
+    }
+    const image = source.thumbnail;
+    const size = image.getSize();
+    if (image.isEmpty() || size.width === 0 || size.height === 0) {
+      return { ok: false, pngBase64: null, width: 0, height: 0, sourceName: source.name, error: 'the OS returned an empty frame — on macOS grant Screen Recording permission to Fairy' };
+    }
+    const png = image.toPNG();
+    if (png.length === 0) {
+      return { ok: false, pngBase64: null, width: 0, height: 0, sourceName: source.name, error: 'the captured frame could not be encoded as PNG' };
+    }
+    return {
+      ok: true,
+      pngBase64: png.toString('base64'),
+      width: size.width,
+      height: size.height,
+      sourceName: source.name,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      pngBase64: null,
+      width: 0,
+      height: 0,
+      sourceName: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 // ── Fairy's hands: real device dependencies for the tool registry ──────────
 // Electron surfaces (shell/powerMonitor/screen) plus plain Node transports; the
 // broker is preferred for Windows-specific data and degrades honestly when offline.
@@ -548,6 +626,35 @@ const systemDeps: SystemDeps = {
     move: (x, y) => pointerService.move(x, y),
     click: (x, y, button, count) => pointerService.click(x, y, button, count),
   },
+  keyboard: {
+    type: (text) => keyboardInjector.type(text),
+    press: (combo) => keyboardInjector.press(combo),
+  },
+  clipboard: {
+    read: async () => {
+      try {
+        // Electron 40+: the clipboard module is async (W3C-style promises).
+        const text = await clipboard.readText();
+        return { ok: true, text: typeof text === 'string' ? text : String(text ?? ''), error: null };
+      } catch (err) {
+        return { ok: false, text: '', error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    write: async (text) => {
+      try {
+        await clipboard.writeText(text);
+        return { ok: true, backend: 'electron-clipboard', error: null };
+      } catch (err) {
+        return { ok: false, backend: 'electron-clipboard', error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  },
+  windows: {
+    control: (req) => windowController.control(req),
+  },
+  screenCapture: {
+    capture: () => capturePrimaryScreen(),
+  },
 };
 const toolRegistry = new ToolRegistry(systemDeps);
 
@@ -597,6 +704,11 @@ const chatService = new ChatService(
     registry: toolRegistry,
     allowCommandExecution: () => settingsStore.load().allowCommandExecution === true,
     allowPointerControl: () => settingsStore.load().allowPointerControl === true,
+    allowKeyboardControl: () => settingsStore.load().allowKeyboardControl === true,
+    allowClipboardControl: () => settingsStore.load().allowClipboardControl === true,
+    allowWindowControl: () => settingsStore.load().allowWindowControl === true,
+    allowFileWrite: () => settingsStore.load().allowFileWrite === true,
+    allowScreenCapture: () => settingsStore.load().allowScreenCapture === true,
   },
   transcripts,
 );
@@ -658,6 +770,78 @@ async function probeBroker(): Promise<void> {
   }
 }
 
+// ── Body (v1.7): launch at login ────────────────────────────────────────────
+const OS_GATE_KEYS: readonly OsGateKey[] = [
+  'allowKeyboardControl', 'allowClipboardControl', 'allowWindowControl', 'allowFileWrite', 'allowScreenCapture',
+];
+
+function isOsGateKey(raw: unknown): raw is OsGateKey {
+  return typeof raw === 'string' && (OS_GATE_KEYS as readonly string[]).includes(raw);
+}
+
+function currentAutostartDeps(): AutostartDeps {
+  return {
+    platform: process.platform,
+    env: process.env,
+    homedir: () => os.homedir(),
+    execPath: process.execPath,
+    appPath: app.getAppPath(),
+    isPackaged: app.isPackaged,
+    setLoginItem: (openAtLogin) => app.setLoginItemSettings({ openAtLogin }),
+    getLoginItem: () => app.getLoginItemSettings(),
+  };
+}
+
+async function setLaunchAtLogin(enabled: boolean): Promise<{ ok: boolean; enabled: boolean; error: string | null; mechanism: string }> {
+  const outcome = await applyAutostart(enabled, currentAutostartDeps());
+  if (outcome.ok) {
+    const cfg = settingsStore.load();
+    if (outcome.enabled) cfg.launchAtLogin = true;
+    else delete cfg.launchAtLogin;
+    settingsStore.save(cfg);
+  }
+  journal?.append({
+    type: 'settings.launch-at-login',
+    payload: {
+      requested: enabled,
+      applied: outcome.enabled,
+      ok: outcome.ok,
+      mechanism: outcome.mechanism,
+      ...(outcome.target !== null ? { target: outcome.target } : {}),
+      ...(outcome.error !== null ? { error: outcome.error } : {}),
+    },
+    acknowledged: true,
+  });
+  return { ok: outcome.ok, enabled: outcome.enabled, error: outcome.error, mechanism: outcome.mechanism };
+}
+
+/** Tray flips bypass the renderer, so refresh the tray checkmark and tell every window. */
+async function toggleLaunchFromTray(enabled: boolean): Promise<void> {
+  const res = await setLaunchAtLogin(enabled);
+  refreshTrayMenu();
+  try {
+    broadcast('settings:changed', toWire(settingsStore.load()));
+  } catch { /* windows may be closing */ }
+  if (!res.ok) {
+    try {
+      new Notification({ title: 'Fairy — start with system', body: res.error ?? 'the OS refused the change' }).show();
+    } catch { /* notifications unavailable */ }
+  }
+}
+
+/** The OS is the source of truth: a removed autostart entry must not stay "on". */
+async function reconcileAutostart(): Promise<void> {
+  try {
+    const status = await readAutostart(currentAutostartDeps());
+    if (!status.ok) return;
+    const cfg = settingsStore.load();
+    const before = cfg.launchAtLogin === true;
+    if (status.enabled) cfg.launchAtLogin = true;
+    else delete cfg.launchAtLogin;
+    if ((cfg.launchAtLogin === true) !== before) settingsStore.save(cfg);
+  } catch { /* best effort at startup */ }
+}
+
 // ── Settings IPC ────────────────────────────────────────────────────────────
 function toWire(cfg: ReturnType<typeof loadConfig>): PersistedConfigWire {
   const pool = effectivePool(cfg);
@@ -678,6 +862,12 @@ function toWire(cfg: ReturnType<typeof loadConfig>): PersistedConfigWire {
     ...(cfg.agreementAcceptedAt !== undefined ? { agreementAcceptedAt: cfg.agreementAcceptedAt } : {}),
     ...(cfg.allowCommandExecution === true ? { allowCommandExecution: true } : {}),
     ...(cfg.allowPointerControl === true ? { allowPointerControl: true } : {}),
+    ...(cfg.allowKeyboardControl === true ? { allowKeyboardControl: true } : {}),
+    ...(cfg.allowClipboardControl === true ? { allowClipboardControl: true } : {}),
+    ...(cfg.allowWindowControl === true ? { allowWindowControl: true } : {}),
+    ...(cfg.allowFileWrite === true ? { allowFileWrite: true } : {}),
+    ...(cfg.allowScreenCapture === true ? { allowScreenCapture: true } : {}),
+    ...(cfg.launchAtLogin === true ? { launchAtLogin: true } : {}),
     ...(cfg.floatingOrb === true ? { floatingOrb: true } : {}),
     allowLocalModels: cfg.allowLocalModels,
   };
@@ -765,6 +955,52 @@ ipcMain.handle('settings:setPointerControl', (_event, raw: unknown): SettingsRes
     return { ok: true, config: toWire(settingsStore.load()) };
   } catch (err) {
     return { ok: false, error: `pointer-control toggle failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+});
+
+// v1.7 OS-control gates: five independent arm switches, off by default, each
+// journalled by name on every flip. The gate is read fresh before every tool
+// call in ChatService; this handler only persists Master's decision.
+ipcMain.handle('settings:setOsGate', (_event, raw: unknown): SettingsResult => {
+  try {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return { ok: false, error: 'invalid payload (expected { gate, enabled })' };
+    }
+    const r = raw as Record<string, unknown>;
+    if (!isOsGateKey(r.gate)) return { ok: false, error: 'unknown OS gate' };
+    if (r.enabled !== true && r.enabled !== false) return { ok: false, error: 'invalid payload (expected boolean)' };
+    const cfg = settingsStore.load();
+    if (r.enabled) cfg[r.gate] = true;
+    else delete cfg[r.gate];
+    settingsStore.save(cfg);
+    let permissionPrompted: boolean | null = null;
+    if (r.enabled && process.platform === 'darwin' && (r.gate === 'allowKeyboardControl' || r.gate === 'allowWindowControl')) {
+      try {
+        permissionPrompted = systemPreferences.isTrustedAccessibilityClient(true);
+      } catch { /* best-effort prompt; probes report the real state */ }
+    }
+    journal?.append({
+      type: 'settings.os-gate',
+      payload: { gate: r.gate, enabled: r.enabled, ...(permissionPrompted !== null ? { accessibilityTrusted: permissionPrompted } : {}) },
+      acknowledged: true,
+    });
+    return { ok: true, config: toWire(settingsStore.load()) };
+  } catch (err) {
+    return { ok: false, error: `OS gate toggle failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+});
+
+// Launch at login (v1.7 body): real OS registration, verified by reading it back.
+ipcMain.handle('settings:setLaunchAtLogin', async (_event, raw: unknown): Promise<SettingsResult> => {
+  if (raw !== true && raw !== false) return { ok: false, error: 'invalid payload (expected boolean)' };
+  try {
+    const res = await setLaunchAtLogin(raw);
+    const config = toWire(settingsStore.load());
+    refreshTrayMenu();
+    if (res.ok) broadcast('settings:changed', config);
+    return res.ok ? { ok: true, config } : { ok: false, error: res.error ?? 'launch-at-login change failed', config };
+  } catch (err) {
+    return { ok: false, error: `launch-at-login toggle failed: ${err instanceof Error ? err.message : String(err)}` };
   }
 });
 
@@ -1027,6 +1263,10 @@ ipcMain.handle('tests:run', async () => {
     reminders: reminderStore,
     registry,
     pointer: { probe: () => pointerService.probe() },
+    keyboard: { probe: () => keyboardInjector.probe() },
+    windows: { probe: () => windowController.probe() },
+    clipboard: { available: () => typeof clipboard.readText === 'function' },
+    screenCapture: { available: () => typeof desktopCapturer.getSources === 'function' },
     search: (q) => searchWeb(q, globalThis.fetch),
     page: (url) => fetchPage(url, globalThis.fetch),
     assertPublic: (url) => { assertPublicUrl(url); },
@@ -1253,7 +1493,7 @@ if (!gotLock) {
       mainWindow.focus();
     }
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     try {
       // Restore persisted keys into the session vault (OS-decrypted).
       const restored = keyStore.loadInto((handle, key) => vault.store(handle, key));
@@ -1267,6 +1507,8 @@ if (!gotLock) {
       // A bad seed must never take down startup — the user can configure via UI.
       console.error('[fairy] provider seeding failed:', err);
     }
+    // Reconcile launch-at-login with the OS before the tray/UI read the config.
+    await reconcileAutostart();
     createWindow();
     void probeBroker();
     // Keep the H.D.D. link indicator honest without a background storm.
